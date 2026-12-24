@@ -1,0 +1,1 @@
+The tiny checkpoint is an untrained, randomly initialized two-layer Qwen2 test model generated locally with MLX 0.33.0 (seed 951) and MLX-LM 0.32.2. The tokenizer uses the byte alphabet with no merges and a single end marker. The fixture tests token parity and process integration. Its output has no semantic meaning.

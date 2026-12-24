@@ -94,6 +94,11 @@ impl Default for Config {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
+    /// Reason for every waiting request and any active victim, keyed by ID.
+    #[serde(default)]
+    pub reasons: std::collections::BTreeMap<u64, Reason>,
+    #[serde(default)]
+    pub required: std::collections::BTreeMap<u64, Requirement>,
     pub admit: Vec<(u64, u64)>,
     pub next: Option<u64>,
     pub victim: Option<u64>,
@@ -104,6 +109,90 @@ pub struct Decision {
     pub rejected: Vec<u64>,
     pub chunk: u64,
     pub minimum_budget: Vec<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    AdmittedJoin,
+    AdmittedNewGroup,
+    WaitMemory,
+    WaitInteractiveReserve,
+    WaitGroupSlot,
+    WaitRowSlot,
+    WaitPadding,
+    WaitPressure,
+    WaitProtectedRequest,
+    WaitExclusive,
+    RejectBudget,
+    Expired,
+    CanceledPressure,
+}
+
+/// Captures every input to a scheduling decision, including calibration.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Snapshot {
+    pub config: Config,
+    pub generation: u64,
+    pub groups: Vec<Group>,
+    pub waiting: Vec<Row>,
+    pub cursor: usize,
+    pub pressure: Pressure,
+    pub used: u64,
+    pub live: u64,
+    pub now_ms: u64,
+}
+impl Snapshot {
+    pub fn replay(&self) -> Decision {
+        decide(
+            &self.config,
+            &self.groups,
+            &self.waiting,
+            self.cursor,
+            self.pressure,
+            self.used,
+            self.live,
+            self.now_ms,
+        )
+    }
+    pub fn to_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+    pub fn from_json(json: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(json)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Requirement {
+    Uncalibrated,
+    Budget {
+        primary: u64,
+        cells: Option<u64>,
+        extra: Vec<u64>,
+    },
+}
+
+/// Returns None when the row can start alone. Extra budgets are in Config order.
+pub fn check_alone(cfg: &Config, row: &Row) -> Option<Requirement> {
+    let view = View::new(cfg, cfg.baseline, 0).idle();
+    let k = cfg.layout().price([row.positions()]).positions;
+    let Some(temp) = cfg.temporary_for(1, row.positions(), cfg.chunk) else {
+        return Some(Requirement::Uncalibrated);
+    };
+    if view.score(k, temp).is_some() {
+        return None;
+    }
+    Some(Requirement::Budget {
+        primary: view.pool.minimum(cfg.dense(k), temp),
+        cells: cfg.cells.map(|_| k),
+        extra: cfg
+            .extra_pools
+            .iter()
+            .map(|(pool, bpt)| pool.minimum(k.saturating_mul(*bpt), 0))
+            .collect(),
+    })
 }
 
 #[derive(Default, Clone, Debug)]
@@ -307,7 +396,7 @@ pub fn fits(cfg: &Config, groups: &[Group], used: u64, live: u64) -> bool {
         .score_groups(groups, false)
         .is_some()
 }
-fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Option<Group> {
+fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Result<Group, Reason> {
     let cfg = view.cfg;
     let reserved_rows = if cfg.max_active >= 2 {
         cfg.max_active.div_ceil(8)
@@ -318,31 +407,38 @@ fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Option<
     let rows: usize = groups.iter().map(|g| g.rows.len()).sum();
     let others = groups.iter().filter(|g| g.class() != I);
     let noninteractive = row.class != I;
-    if rows >= cfg.max_active
-        || (noninteractive
-            && others.clone().map(|g| g.rows.len()).sum::<usize>()
-                >= cfg.max_active - reserved_rows)
-    {
-        return None;
+    if rows >= cfg.max_active {
+        return Err(Reason::WaitRowSlot);
     }
+    if noninteractive
+        && others.clone().map(|g| g.rows.len()).sum::<usize>() >= cfg.max_active - reserved_rows
+    {
+        return Err(Reason::WaitInteractiveReserve);
+    }
+    let reserve_blocked =
+        noninteractive && others.clone().count() >= cfg.max_groups - reserved_groups;
+    let background_full = row.class == B
+        && groups.iter().filter(|g| g.class() == B).count()
+            >= cfg.max_groups.saturating_sub(2).max(1);
+    let mut refusal = if reserve_blocked && groups.len() < cfg.max_groups && !background_full {
+        Reason::WaitInteractiveReserve
+    } else {
+        Reason::WaitGroupSlot
+    };
+    let mut priced = false;
     let new_id = groups
         .iter()
         .map(|g| g.id)
         .max()
         .unwrap_or_default()
-        .checked_add(1)?;
+        .checked_add(1)
+        .ok_or(Reason::WaitGroupSlot)?;
     (0..=groups.len())
         .filter_map(|index| {
             let new = index == groups.len();
             let mut trial = groups.to_vec();
             if new {
-                if groups.len() >= cfg.max_groups
-                    || (noninteractive
-                        && others.clone().count() >= cfg.max_groups - reserved_groups)
-                    || (row.class == B
-                        && groups.iter().filter(|g| g.class() == B).count()
-                            >= cfg.max_groups.saturating_sub(2).max(1))
-                {
+                if groups.len() >= cfg.max_groups || reserve_blocked || background_full {
                     return None;
                 }
                 trial.push(Group {
@@ -358,8 +454,16 @@ fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Option<
             let charge = cfg.layout().price(group.rows.iter().map(Row::positions));
             let padding = Ratio(charge.wasted, charge.positions.max(1));
             if padding > Ratio(1, 4) {
+                if !priced {
+                    refusal = Reason::WaitPadding;
+                }
                 return None;
             }
+            if !priced {
+                refusal = Reason::WaitMemory;
+                priced = true;
+            }
+            let score = view.score_groups(&trial, false)?;
             if confined {
                 let interactive = trial.iter().filter(|g| g.class() == I);
                 if interactive.clone().count() > reserved_groups
@@ -369,12 +473,13 @@ fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Option<
                         .try_fold(0u64, |s, g| s.checked_add(cfg.cost(g)))?
                         > cfg.layout().price([cfg.reserve_tokens]).positions
                 {
+                    refusal = Reason::WaitProtectedRequest;
                     return None;
                 }
             }
-            let score = view.score_groups(&trial, false)?;
-            if noninteractive && !groups.is_empty() {
-                view.score_groups(&trial, true)?;
+            if noninteractive && !groups.is_empty() && view.score_groups(&trial, true).is_none() {
+                refusal = Reason::WaitInteractiveReserve;
+                return None;
             }
             let comfortable = !new && score[0] <= Ratio(85, 100);
             let key = if comfortable {
@@ -386,6 +491,7 @@ fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Option<
         })
         .min_by_key(|(key, _)| key.clone())
         .map(|(_, group)| group)
+        .ok_or(refusal)
 }
 
 fn victim(cfg: &Config, groups: &[Group]) -> Option<u64> {
@@ -437,6 +543,14 @@ pub fn decide(
             B => 1800000,
         };
         let expired = now_ms.saturating_sub(row.arrival_ms) >= ttl;
+        plan.reasons.insert(
+            row.id,
+            if expired {
+                Reason::Expired
+            } else {
+                Reason::WaitPressure
+            },
+        );
         if expired {
             plan.expires.push(row.id)
         }
@@ -444,6 +558,9 @@ pub fn decide(
     });
     if pressure == Pressure::Critical {
         plan.victim = victim(cfg, &groups);
+        if let Some(id) = plan.victim {
+            plan.reasons.insert(id, Reason::CanceledPressure);
+        }
         return plan;
     }
     if pressure == Pressure::Unknown {
@@ -456,12 +573,13 @@ pub fn decide(
             rows: vec![row.clone()],
             last_step: 0,
         }];
-        if view.idle().score_groups(&alone, false).is_none() {
+        if let Some(required) = check_alone(cfg, &row) {
             plan.rejected.push(row.id);
-            if let Some(t) = cfg.lifetime(&alone, cfg.chunk) {
-                plan.minimum_budget
-                    .push((row.id, view.pool.minimum(cfg.dense(cfg.cost(&alone[0])), t)));
+            plan.reasons.insert(row.id, Reason::RejectBudget);
+            if let Requirement::Budget { primary, .. } = required {
+                plan.minimum_budget.push((row.id, primary));
             }
+            plan.required.insert(row.id, required);
             continue;
         }
         let exclusive = row.class != I && view.idle().score_groups(&alone, true).is_none();
@@ -498,15 +616,29 @@ pub fn decide(
         let row = &queue[idx].0;
         if queue[idx].1 && !groups.is_empty() {
             plan.exclusive.push(row.id);
+            plan.reasons.insert(row.id, Reason::WaitExclusive);
             continue;
         }
         let confined = protected.is_some_and(|i| queue[i].0.age() < row.age());
         if confined && (row.class != I || queue[protected.unwrap()].0.class == I) {
+            plan.reasons.insert(row.id, Reason::WaitProtectedRequest);
             continue;
         }
-        let Some(group) = place(view, &groups, row, confined) else {
-            continue;
+        let group = match place(view, &groups, row, confined) {
+            Ok(group) => group,
+            Err(reason) => {
+                plan.reasons.insert(row.id, reason);
+                continue;
+            }
         };
+        plan.reasons.insert(
+            row.id,
+            if groups.iter().any(|g| g.id == group.id) {
+                Reason::AdmittedJoin
+            } else {
+                Reason::AdmittedNewGroup
+            },
+        );
         plan.admit.push((row.id, group.id));
         groups.retain(|g| g.id != group.id);
         groups.push(group);
@@ -707,5 +839,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn replay_reasons_survive_json() {
+        let mut snapshot = Snapshot {
+            config: Config {
+                max_groups: 1,
+                ..Default::default()
+            },
+            waiting: vec![row(1, N, 256), row(2, N, 256), row(3, N, 4096)],
+            ..Default::default()
+        };
+        let plan = snapshot.replay();
+        assert_eq!(plan.reasons[&1], Reason::AdmittedNewGroup);
+        assert_eq!(plan.reasons[&2], Reason::AdmittedJoin);
+        assert_eq!(plan.reasons[&3], Reason::WaitPadding);
+        let restored = Snapshot::from_json(&snapshot.to_json().unwrap()).unwrap();
+        assert_eq!(restored.replay(), plan);
+        assert_eq!(
+            serde_json::from_str::<Decision>(&serde_json::to_string(&plan).unwrap()).unwrap(),
+            plan
+        );
+        snapshot.pressure = Pressure::Unknown;
+        assert_eq!(snapshot.replay().reasons[&1], Reason::WaitPressure);
+        snapshot.now_ms = 120000;
+        assert_eq!(snapshot.replay().reasons[&2], Reason::Expired);
+    }
+
+    #[test]
+    fn alone_distinguishes_calibration_from_cell_shortfall() {
+        let job = row(1, N, 512);
+        let mut cfg = Config {
+            cells: Some(256),
+            ..Default::default()
+        };
+        assert_eq!(
+            check_alone(&cfg, &job),
+            Some(Requirement::Budget {
+                primary: 2560 * MIB,
+                cells: Some(512),
+                extra: vec![]
+            })
+        );
+        cfg.cells = Some(512);
+        assert_eq!(check_alone(&cfg, &job), None);
+        cfg.calibration = Some(Calibration::default());
+        assert_eq!(check_alone(&cfg, &job), Some(Requirement::Uncalibrated));
+        let d = run(&cfg, &[], &[job]);
+        assert_eq!(d.reasons[&1], Reason::RejectBudget);
+        assert_eq!(d.required[&1], Requirement::Uncalibrated);
     }
 }
