@@ -34,8 +34,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .map(String::as_str)
             };
             let backend = option("--backend");
+            if backend.is_some_and(|b| !matches!(b, "mlx" | "llamacpp")) {
+                return Err("Unknown backend".into());
+            }
+            let default_backend = if cfg!(target_os = "macos") {
+                "mlx"
+            } else {
+                "llamacpp"
+            };
             if matches!(arg(0), "catalog" | "list" | "pull" | "remove") {
-                return catalog::command(&root, arg(0), arg(1), backend);
+                return catalog::command(
+                    &root,
+                    arg(0),
+                    arg(1),
+                    backend.or_else(|| (arg(0) == "pull").then_some(default_backend)),
+                );
             }
             if arg(0) == "doctor" {
                 println!(
@@ -64,9 +77,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .output()
                     .is_ok_and(|o| o.status.success())
                 );
+                println!(
+                    "llama.cpp available: {}",
+                    std::process::Command::new(
+                        std::env::var_os("LLAMA_PYTHON").unwrap_or_else(|| "python3".into())
+                    )
+                    .args(["-I", "-c", "import llama_cpp"])
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+                );
                 return catalog::command(&root, "list", "", None);
             }
-            let explicit = std::path::Path::new(arg(1)).is_dir() && !arg(1).is_empty();
+            let local = std::path::Path::new(arg(1));
+            let gguf = local.extension().is_some_and(|e| e == "gguf") && local.is_file();
+            let explicit = (local.is_dir() || gguf) && !arg(1).is_empty();
             let alias = if explicit {
                 arg(2)
             } else if arg(1).starts_with("--") {
@@ -136,7 +160,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     alias: alias.into(),
                     path: std::path::absolute(arg(1))?.to_string_lossy().into_owned(),
                     revision: arg(3).into(),
-                    backend: "mlx".into(),
+                    backend: backend
+                        .unwrap_or(if gguf { "llamacpp" } else { "mlx" })
+                        .into(),
                 }
             } else if cfg.model == "fake" {
                 Model {
@@ -146,7 +172,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     revision: "0".into(),
                 }
             } else {
-                catalog::resolve(&root, &cfg.model, backend.unwrap_or("mlx"))?
+                catalog::resolve(&root, &cfg.model, backend.unwrap_or(default_backend))?
             };
             let chosen = match cfg.budget {
                 serde_json::Value::String(s) if s == "auto" => None,
