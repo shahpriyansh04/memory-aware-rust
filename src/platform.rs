@@ -89,7 +89,7 @@ pub fn footprint() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let s = std::fs::read_to_string("/proc/self/status").ok()?;
-        return Some(
+        Some(
             s.lines()
                 .find(|x| x.starts_with("VmRSS:"))?
                 .split_whitespace()
@@ -97,7 +97,7 @@ pub fn footprint() -> Option<u64> {
                 .parse::<u64>()
                 .ok()?
                 * 1024,
-        );
+        )
     }
     #[cfg(not(target_os = "linux"))]
     None
@@ -188,4 +188,15 @@ fn stale_signal() {
         ),
         Some(49152)
     );
+}
+
+pub fn physical_bytes() -> Option<u64> {
+    if cfg!(target_os = "macos") {
+        command("/usr/sbin/sysctl", &["-n", "hw.memsize"])?
+            .trim()
+            .parse()
+            .ok()
+    } else {
+        None
+    }
 }
