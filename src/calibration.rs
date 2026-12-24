@@ -172,9 +172,23 @@ pub fn find(model: &Model) -> Result<Calibration, String> {
 /// Measure a bounded shape on the local model. Measure all named phases, then
 /// conservatively charge the largest transient observed to each phase.
 pub fn measure(model: &Model, positions: u64, rows: usize, chunk: u64) -> Result<PathBuf, String> {
+    measure_with_budget(
+        model,
+        positions,
+        rows,
+        chunk,
+        budgets::unified(false, None)?,
+    )
+}
+pub fn measure_with_budget(
+    model: &Model,
+    positions: u64,
+    rows: usize,
+    chunk: u64,
+    budget: u64,
+) -> Result<PathBuf, String> {
     let file = path(model)?;
     let source = source(model)?;
-    let budget = budgets::unified(false, None)?;
     budgets::check_load_peak(model, budget)?;
     let mut device = MlxBackend::load(model.path.as_ref(), budget)?;
     if !(1..=32).contains(&rows) || !(8..=device.context()).contains(&positions) || chunk == 0 {
@@ -322,6 +336,11 @@ mod tests {
             revision: "test".into(),
             path: std::env::var("MLX_MODEL").unwrap(),
         };
+        model.path = format!("{}/./", model.path);
+        assert!(
+            !path(&model).unwrap().exists(),
+            "refusing to overwrite an existing measurement"
+        );
         let file = measure(&model, 512, 2, 256).unwrap();
         let table = find(&model).unwrap();
         assert_eq!(table.0.len(), 5);

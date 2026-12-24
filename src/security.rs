@@ -355,7 +355,17 @@ fn assign(dst: &mut Value, path: &str, v: Value) -> Result<(), String> {
     }
     let mut target = dst;
     for part in path.split('.') {
-        target = target.get_mut(part).ok_or(INVALID)?;
+        target = target.get_mut(part).ok_or_else(|| {
+            if path.len() <= 64
+                && path
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b"._".contains(&b))
+            {
+                format!("Unknown setting {path}")
+            } else {
+                INVALID.to_string()
+            }
+        })?;
     }
     let valid = match path {
         "model" => v

@@ -67,12 +67,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return catalog::command(&root, "list", "", None);
             }
             let explicit = std::path::Path::new(arg(1)).is_dir() && !arg(1).is_empty();
-            let alias = if explicit { arg(2) } else { arg(1) };
+            let alias = if explicit {
+                arg(2)
+            } else if arg(1).starts_with("--") {
+                ""
+            } else {
+                arg(1)
+            };
             let mut settings = serde_json::json!({});
             if !alias.is_empty() {
                 settings["model"] = alias.into()
             }
-            let legacy = if explicit {
+            let legacy = if arg(0) == "calibrate" {
+                ""
+            } else if explicit {
                 arg(4)
             } else if alias == "fake" {
                 arg(2)
@@ -88,13 +96,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 settings["budget"] = if b == "auto" {
                     b.into()
                 } else {
-                    b.parse::<u64>()?.into()
+                    let mib = b.parse::<u64>()?;
+                    if mib < 1024 {
+                        let total = if alias == "fake" {
+                            24u64 << 30
+                        } else {
+                            platform::physical_bytes().ok_or("Cannot determine available memory")?
+                        };
+                        let pool = memory_aware::budgets::Capacity {
+                            id: "unified",
+                            kind: memory_aware::budgets::Kind::Unified,
+                            total,
+                            used_by_others: 0,
+                        };
+                        return Err(format!(
+                            "Choose a budget from 1,024 to {} MiB.",
+                            pool.allowed().1 / memory_aware::memory::MIB
+                        )
+                        .into());
+                    }
+                    mib.into()
                 }
             }
             let file = if let Some(f) = option("--config") {
                 let p = std::path::PathBuf::from(f);
                 if !p.is_file() {
-                    return Err("Missing settings file".into());
+                    return Err("Settings file does not exist".into());
                 }
                 p
             } else {
@@ -121,25 +148,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 catalog::resolve(&root, &cfg.model, backend.unwrap_or("mlx"))?
             };
-            if arg(0) == "calibrate" {
-                if model.backend == "fake" {
-                    println!("Fake backend uses fixed costs");
-                    return Ok(());
-                }
-                let (positions, rows) = if explicit {
-                    (arg(4).parse()?, arg(5).parse()?)
-                } else {
-                    (
-                        option("--positions").unwrap_or("2048").parse()?,
-                        option("--rows").unwrap_or("4").parse()?,
-                    )
-                };
-                println!(
-                    "{}",
-                    calibration::measure(&model, positions, rows, 256)?.display()
-                );
-                return Ok(());
-            }
             let chosen = match cfg.budget {
                 serde_json::Value::String(s) if s == "auto" => None,
                 serde_json::Value::Number(n) => Some(n.as_u64().ok_or("Invalid budget")?),
@@ -157,7 +165,40 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or("Invalid memory budget")
                 })
                 .transpose()?;
-            memory_aware::budgets::unified(model.backend == "fake", budgets.as_ref())?;
+            let budget = memory_aware::budgets::unified(model.backend == "fake", budgets.as_ref())?;
+            if model.backend == "fake" {
+                memory_aware::budgets::check_weights(
+                    &model,
+                    1024 * memory_aware::memory::MIB,
+                    budget,
+                )?;
+            }
+            if arg(0) == "calibrate" {
+                if model.backend == "fake" {
+                    println!("Fake backend uses fixed costs");
+                    return Ok(());
+                }
+                let (positions, rows) = if explicit {
+                    (arg(4).parse()?, arg(5).parse()?)
+                } else {
+                    (
+                        option("--positions").unwrap_or("2048").parse()?,
+                        option("--rows").unwrap_or("4").parse()?,
+                    )
+                };
+                println!(
+                    "{}",
+                    calibration::measure_with_budget(
+                        &model,
+                        positions,
+                        rows,
+                        cfg.limits["chunk_tokens"].as_u64().unwrap_or(256),
+                        budget
+                    )?
+                    .display()
+                );
+                return Ok(());
+            }
             let mut limits = cfg.limits;
             limits["intake"] = cfg.intake;
             limits["queue_timeout_s"] = cfg.queue_timeout_s;

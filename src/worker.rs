@@ -248,6 +248,7 @@ pub fn run() -> io::Result<()> {
                 if percent.is_none() {
                     missing.push("available");
                 }
+                let previous = engine.pressure;
                 engine.pressure = recovery.update(
                     now,
                     percent,
@@ -259,6 +260,16 @@ pub fn run() -> io::Result<()> {
                 engine.pressure_sample(now, percent, false);
                 if let Some((t, Level::Critical)) = r.signal {
                     engine.native_signal(now.saturating_sub(mac.now_ms().saturating_sub(t)));
+                }
+                if engine.pressure != previous && deadline.is_none() {
+                    emit(state(
+                        match engine.pressure {
+                            Pressure::Normal => "ready",
+                            Pressure::Critical => "critical",
+                            _ => "constrained",
+                        },
+                        "",
+                    ))?;
                 }
                 trial = false;
                 if matches!(engine.pressure, Pressure::Constrained | Pressure::Critical)

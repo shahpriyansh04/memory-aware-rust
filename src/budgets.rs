@@ -211,6 +211,9 @@ pub fn check_load_peak(model: &Model, budget: u64) -> Result<(), String> {
     if weights == 0 {
         return Err(format!("The files of '{}' are missing.", model.alias));
     }
+    check_weights(model, weights, budget)
+}
+pub fn check_weights(model: &Model, weights: u64, budget: u64) -> Result<(), String> {
     let needed = u128::from(weights) + u128::from(safety_margin(budget));
     if needed > u128::from(budget) {
         return Err(format!(

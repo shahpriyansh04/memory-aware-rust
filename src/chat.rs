@@ -38,12 +38,23 @@ impl Tx {
             Message::Delta { text, .. } => text.len() + 192,
             _ => 128,
         };
-        let prev = self.used.fetch_add(size, Ordering::Relaxed);
-        if (prev > 0 && prev + size > self.max) || self.tx.try_send((msg, size)).is_err() {
-            self.used.fetch_sub(size, Ordering::Relaxed);
-            return Err(());
+        // This runs on the supervisor thread. Allow the HTTP task a scheduling
+        // turn when several events arrive together, without growing the queue.
+        let deadline = std::time::Instant::now() + Duration::from_millis(5);
+        loop {
+            let used = self.used.load(Ordering::Relaxed);
+            if (used == 0 || used.saturating_add(size) <= self.max)
+                && let Ok(slot) = self.tx.try_reserve()
+            {
+                self.used.fetch_add(size, Ordering::Relaxed);
+                slot.send((msg, size));
+                return Ok(());
+            }
+            if self.tx.is_closed() || std::time::Instant::now() >= deadline {
+                return Err(());
+            }
+            std::thread::sleep(Duration::from_micros(100));
         }
-        Ok(())
     }
 }
 impl Rx {
@@ -214,7 +225,14 @@ impl Dispatcher {
                     if tx.try_send(m).is_err() {
                         let _ = worker.send(Message::Cancel {
                             request_id: id.clone(),
-                            reason: Some("canceled_slow_consumer".into()),
+                            reason: Some(
+                                if tx.tx.is_closed() {
+                                    "canceled_client"
+                                } else {
+                                    "canceled_slow_consumer"
+                                }
+                                .into(),
+                            ),
                         });
                         streams.remove(&id);
                     } else if terminal {
@@ -427,7 +445,13 @@ fn validate_at(v: &Value, param: &mut String) -> Checked<Validated> {
         (x, Value::Null) | (Value::Null, x) => x.as_u64().ok_or(BAD)?,
         _ => return Err(BAD),
     };
-    if !(1..=profile.as_ref().map_or(4096, |e| e.max_output_tokens)).contains(&n) {
+    if !(1..=profile
+        .as_ref()
+        .map_or(if v["model"] == "fake" { 30000 } else { 4096 }, |e| {
+            e.max_output_tokens
+        }))
+        .contains(&n)
+    {
         return Err(BAD);
     }
     *param = "temperature".into();
@@ -701,4 +725,32 @@ async fn execute(
         Body::from_stream(stream),
     )
         .into_response())
+}
+
+#[test]
+fn stalled_stream_is_bounded_and_disconnect_is_distinct() {
+    let (tx, rx) = mpsc::channel(4);
+    let used = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sender = Tx {
+        tx,
+        used: used.clone(),
+        max: 256,
+    };
+    let mut receiver = Rx { rx, used };
+    sender.try_send(Message::Heartbeat).unwrap();
+    sender.try_send(Message::Heartbeat).unwrap();
+    assert!(sender.try_send(Message::Heartbeat).is_err());
+    assert!(!sender.tx.is_closed());
+    assert_eq!(sender.used.load(Ordering::Relaxed), 256);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    assert!(matches!(
+        rt.block_on(receiver.recv()),
+        Some(Message::Heartbeat)
+    ));
+    sender.try_send(Message::Heartbeat).unwrap();
+    drop(receiver);
+    assert!(sender.try_send(Message::Heartbeat).is_err());
+    assert!(sender.tx.is_closed());
 }

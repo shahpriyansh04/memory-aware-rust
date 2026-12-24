@@ -116,3 +116,22 @@ fn concurrent_writers_do_not_drop_keys() {
     }
     fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn service_and_calibration_enforce_budget_before_starting() {
+    let path = dir();
+    fs::create_dir_all(&path).unwrap();
+    for action in ["serve", "calibrate"] {
+        for (amount, expected) in [("1023", "1,024 to "), ("1024", "needs about")] {
+            let result = std::process::Command::new(env!("CARGO_BIN_EXE_memory-aware"))
+                .env("HOME", &path)
+                .env("XDG_DATA_HOME", &path)
+                .args([action, "fake", "--budget", amount])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(2));
+            assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
+        }
+    }
+    fs::remove_dir_all(path).unwrap();
+}
