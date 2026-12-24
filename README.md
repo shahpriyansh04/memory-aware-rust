@@ -8,10 +8,11 @@ The scheduler, memory model, engine, replay runner, worker protocol and supervis
 
 | Linux CPU measurement | Python median | Rust median | Interpretation |
 |---|---:|---:|---|
+| [Four concurrent requests](bench/paired/README.md) | 63.94 ms | 51.15 ms | 20% lower median elapsed time across six pairs. Rust was slower in one pair. |
 | [512,000 cache prices](bench/results/pricing.md) | 1,340.38 ms | 8.82 ms | Identical checksum. The ratio includes different API and allocation costs. |
 | [32 generated tokens](bench/results/decode.md) | 74.24 ms | 63.59 ms | 20 matching outputs in 10 pairs. Both use MLX-LM. |
 
-The generation measurements cover warm backend calls on a tiny untrained model. Samples overlap. They exclude startup, queueing and the gateway. A production speedup remains unproven. The [reference benchmark](docs/adr/0010-g1-decision.md) needs an M4 MacBook Air with 16 GB of memory and the default 7B model.
+Generation tests use a tiny untrained model. The four-request test includes queueing. The single-generation test isolates warm backend calls. Both exclude startup and the gateway. A production speedup remains unproven. The [reference benchmark](docs/adr/0010-g1-decision.md) needs an M4 MacBook Air with 16 GB of memory and the default 7B model.
 
 ## Build and run
 
