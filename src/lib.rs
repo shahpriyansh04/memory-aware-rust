@@ -6,3 +6,5 @@ pub mod engine;
 pub mod memory;
 pub mod mlx;
 pub mod policy;
+pub mod supervisor;
+pub mod worker;
