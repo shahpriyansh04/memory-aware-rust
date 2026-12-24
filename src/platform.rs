@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    fs::{File, OpenOptions},
+    fs::File,
     io,
     path::{Path, PathBuf},
     process::Child,
@@ -44,13 +44,18 @@ impl Platform for FakePlatform {
     }
 }
 pub fn private_file(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    #[cfg(unix)]
+    #[cfg(windows)]
+    return windows::private(path, "new");
+    #[cfg(not(windows))]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        let mut opts = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.write(true).create_new(true).open(path)
     }
-    opts.write(true).create_new(true).open(path)
 }
 pub fn data_dir() -> Option<PathBuf> {
     if cfg!(windows) {
@@ -86,20 +91,11 @@ pub fn footprint() -> Option<u64> {
             }
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
-        let s = std::fs::read_to_string("/proc/self/status").ok()?;
-        Some(
-            s.lines()
-                .find(|x| x.starts_with("VmRSS:"))?
-                .split_whitespace()
-                .nth(1)?
-                .parse::<u64>()
-                .ok()?
-                * 1024,
-        )
+        sensors::footprint()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     None
 }
 use std::{
@@ -178,7 +174,15 @@ mod sensors {
         }
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as sensors;
+#[cfg(windows)]
+pub(crate) mod windows;
+#[cfg(windows)]
+use windows as sensors;
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod sensors {
     pub fn total() -> Option<u64> {
         None
@@ -196,7 +200,7 @@ struct Helper {
     thread: thread::JoinHandle<()>,
 }
 impl Helper {
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     fn spawn(
         start: Instant,
         interval: std::time::Duration,
@@ -229,38 +233,39 @@ impl Helper {
     }
 }
 
-pub struct Mac {
+pub type Mac = Native;
+pub struct Native {
     start: Instant,
     helper: Option<Helper>,
 }
-impl Default for Mac {
+impl Default for Native {
     fn default() -> Self {
         let start = Instant::now();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let helper = Helper::spawn(
             start,
             std::time::Duration::from_millis(500),
             sensors::pressure,
         )
         .ok();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         let helper = None;
         Self { start, helper }
     }
 }
-impl Mac {
+impl Native {
     pub fn stop_helper(&mut self) {
         if let Some(helper) = self.helper.take() {
             helper.shutdown()
         }
     }
 }
-impl Drop for Mac {
+impl Drop for Native {
     fn drop(&mut self) {
         self.stop_helper()
     }
 }
-impl Platform for Mac {
+impl Platform for Native {
     fn now_ms(&self) -> u64 {
         self.start.elapsed().as_millis() as u64
     }
@@ -336,4 +341,15 @@ pub fn system_pool(separate_gpu: bool) -> &'static str {
 fn discrete_backend_keeps_host_and_device_separate() {
     assert_eq!(system_pool(true), "host");
     assert_eq!(system_pool(false), "unified");
+}
+
+pub fn estimated_pressure() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::estimated()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
