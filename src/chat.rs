@@ -64,12 +64,15 @@ impl Rx {
         Some(msg)
     }
 }
+mod fleet;
+pub use fleet::Allocation;
 enum Command {
     Route(Message, Option<Tx>),
     Revoke(BTreeSet<String>),
 }
 #[derive(Clone)]
 pub struct Dispatcher {
+    fleet: Option<Arc<fleet::Fleet>>,
     pub registry: crate::operator::Registry,
     failure: Arc<Mutex<Option<String>>>,
     tx: std::sync::mpsc::Sender<Command>,
@@ -80,7 +83,7 @@ pub struct Dispatcher {
     stream_bytes: usize,
     intake: Arc<tokio::sync::Semaphore>,
 }
-fn unique() -> String {
+pub(crate) fn unique() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     format!(
         "req-{}-{}",
@@ -114,6 +117,7 @@ impl Dispatcher {
             worker.models().to_vec(),
             worker.intake_config(),
             worker.state().into(),
+            Default::default(),
             move || Ok(worker),
         )
     }
@@ -125,6 +129,7 @@ impl Dispatcher {
             vec![model.alias.clone()],
             limits.get("intake").unwrap_or(limits).clone(),
             "loading".into(),
+            Default::default(),
             move || Supervisor::start(binary, load),
         )
     }
@@ -132,13 +137,13 @@ impl Dispatcher {
         models: Vec<String>,
         cfg: Value,
         initial: String,
+        registry: crate::operator::Registry,
         start: impl FnOnce() -> std::io::Result<Supervisor> + Send + 'static,
     ) -> Self {
         let limit =
             |k: &str, default: u64| cfg[k].as_u64().unwrap_or(default).clamp(1, 1 << 30) as usize;
         let (tx, rx) = std::sync::mpsc::channel();
 
-        let registry = crate::operator::Registry::default();
         let records = registry.clone();
         let snapshot = Arc::new(Mutex::new((initial, BTreeSet::new())));
         let state = snapshot.clone();
@@ -204,6 +209,7 @@ impl Dispatcher {
                     }
                 }
                 let m = worker.poll_event(Duration::from_millis(3));
+                records.restarts(&worker.models()[0], worker.restarts());
                 let mut current = worker.state();
                 if current == "failed" && m.is_ok() {
                     current = "starting";
@@ -242,6 +248,7 @@ impl Dispatcher {
             }
         });
         Self {
+            fleet: None,
             registry,
             failure,
             tx,
@@ -261,15 +268,50 @@ impl Dispatcher {
         self.models.clone()
     }
     pub fn state(&self) -> String {
+        if let Some(f) = &self.fleet {
+            let states: Vec<_> = f.workers.iter().map(Self::state).collect();
+            for state in [
+                "ready",
+                "constrained",
+                "critical",
+                "draining",
+                "starting",
+                "loading",
+                "failed",
+                "stopped",
+            ] {
+                if states.iter().any(|s| s == state) {
+                    return state.into();
+                }
+            }
+        }
         self.snapshot.lock().unwrap().0.clone()
     }
     pub fn clients(&self) -> BTreeSet<String> {
+        if let Some(f) = &self.fleet {
+            return f.workers.iter().flat_map(Self::clients).collect();
+        }
         self.snapshot.lock().unwrap().1.clone()
     }
     pub fn cancel_clients(&self, ids: &BTreeSet<String>) {
+        if let Some(f) = &self.fleet {
+            for w in &f.workers {
+                w.cancel_clients(ids)
+            }
+            return;
+        }
         let _ = self.tx.send(Command::Revoke(ids.clone()));
     }
     pub fn send(&self, m: Message) -> Result<(), String> {
+        if let Some(f) = &self.fleet {
+            let mut sent = false;
+            for w in &f.workers {
+                sent |= w.send(m.clone()).is_ok()
+            }
+            return sent
+                .then_some(())
+                .ok_or_else(|| "device_unavailable".into());
+        }
         self.tx
             .send(Command::Route(m, None))
             .map_err(|_| "device_unavailable".into())
@@ -296,7 +338,7 @@ impl Dispatcher {
             .flatten()
             .ok_or_else(|| "device_unavailable".into())
     }
-    pub async fn status(&self) -> Result<Value, String> {
+    async fn local_status(&self) -> Result<Value, String> {
         if matches!(
             self.state().as_str(),
             "loading" | "failed" | "stopped" | "starting"
@@ -608,8 +650,11 @@ async fn execute(
         .map_err(|_| "body_too_large")?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| BAD)?;
     let model = v["model"].as_str().ok_or(BAD)?;
-    if !worker.models.iter().any(|m| m == model) {
-        return Err("model_not_found".into());
+    let worker = worker.select(model).ok_or("model_not_found")?;
+    match worker.state().as_str() {
+        "ready" | "constrained" => (),
+        "critical" => return Err("critical_pressure".into()),
+        _ => return Err("device_unavailable".into()),
     }
     let mut param = String::new();
     let (messages, n, sampling, stop, stream, include) = match validate_at(&v, &mut param) {

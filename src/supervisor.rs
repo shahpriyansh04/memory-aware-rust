@@ -26,6 +26,8 @@ impl Drop for Process {
 }
 impl Process {
     fn start(binary: &Path, load: Message) -> io::Result<(Self, Message)> {
+        static LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _loading = LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut command = Command::new(binary);
         #[cfg(unix)]
         {
@@ -123,6 +125,7 @@ pub struct Supervisor {
     jobs: usize,
     waiting_bodies: usize,
     calls: BTreeSet<String>,
+    applying: BTreeMap<String, crate::budgets::Budgets>,
     events: VecDeque<Message>,
     draining: bool,
     started: Instant,
@@ -183,6 +186,7 @@ impl Supervisor {
             unsent: VecDeque::new(),
             tokenizing: BTreeSet::new(),
             calls: BTreeSet::new(),
+            applying: Default::default(),
             events: VecDeque::new(),
             draining: false,
             started: Instant::now(),
@@ -327,7 +331,18 @@ impl Supervisor {
             return Err(ErrorKind::AlreadyExists.into());
         }
         let drain = matches!(message, Message::Drain { .. });
+        let applying = if let Message::ApplyBudget {
+            call_id, budgets, ..
+        } = &message
+        {
+            Some((call_id.clone(), budgets.clone()))
+        } else {
+            None
+        };
         self.process.as_ref().unwrap().write(message)?;
+        if let Some((call, b)) = applying {
+            self.applying.insert(call, b);
+        }
         if let Some((set, id)) = tracking {
             set.insert(id);
         }
@@ -384,6 +399,7 @@ impl Supervisor {
     fn lost(&mut self, error: Error) {
         self.unsent.clear();
         self.tokenizing.clear();
+        self.applying.clear();
         self.process.take();
         self.state = if self.draining { "stopped" } else { "failed" }.into();
         self.clients.clear();
@@ -541,6 +557,22 @@ impl Supervisor {
                     }
                     Message::Reply { call_id, .. } | Message::Status { call_id, .. } => {
                         self.calls.remove(call_id);
+                        if let Some(b) = self.applying.remove(call_id)
+                            && let Message::Reply {
+                                error: None,
+                                generation: Some(n),
+                                ..
+                            } = &m
+                            && let Message::Load {
+                                limits, budgets, ..
+                            } = &mut self.load
+                        {
+                            *budgets = Some(b);
+                            if limits.is_null() {
+                                *limits = serde_json::json!({});
+                            }
+                            limits["generation"] = (*n).into();
+                        }
                     }
                     _ => (),
                 }

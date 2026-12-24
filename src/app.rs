@@ -36,7 +36,7 @@ async fn ready(State(app): State<App>) -> Response {
         .insert("retry-after", "1".parse().unwrap());
     res
 }
-async fn identity(req: Request, next: Next) -> Response {
+async fn identity(State(app): State<App>, req: Request, next: Next) -> Response {
     let id = req
         .headers()
         .get("x-request-id")
@@ -62,6 +62,10 @@ async fn identity(req: Request, next: Next) -> Response {
         let (mut parts, body) = response.into_parts();
         let bytes = axum::body::to_bytes(body, 65536).await.unwrap_or_default();
         let mut value=serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_else(|_|json!({"error":{"code":"invalid_request","param":null,"message":"Request unavailable","type":"invalid_request_error"}}));
+        app.worker
+            .registry
+            .metrics()
+            .error(value["error"]["code"].as_str().unwrap_or("other"));
         value["request_id"] = json!(id.to_str().unwrap_or_default());
         parts.headers.remove("content-length");
         parts
@@ -75,6 +79,7 @@ pub fn router(app: App, keys: KeyStore, port: u16) -> Router {
     Router::new()
         .merge(chat::routes())
         .merge(operator::router())
+        .merge(crate::observability::routes())
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/readyz", get(ready))
         .fallback(|| async { failure(StatusCode::NOT_FOUND, "invalid_request") })
@@ -85,10 +90,16 @@ pub fn router(app: App, keys: KeyStore, port: u16) -> Router {
             (keys, port),
             security::guard,
         ))
-        .layer(middleware::from_fn(identity))
+        .layer(middleware::from_fn_with_state(app.clone(), identity))
         .with_state(app)
 }
-pub async fn serve(keys: KeyStore, port: u16, load: Message, grace: f64) -> io::Result<()> {
+pub async fn serve(
+    keys: KeyStore,
+    port: u16,
+    loads: Vec<Message>,
+    plan: chat::Allocation,
+    grace: f64,
+) -> io::Result<()> {
     keys.authenticate("startup").map_err(io::Error::other)?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
@@ -99,7 +110,15 @@ pub async fn serve(keys: KeyStore, port: u16, load: Message, grace: f64) -> io::
             )
         })?;
     let port = listener.local_addr()?.port();
-    let worker = Dispatcher::loading(std::env::current_exe()?, load);
+    let limits = loads.first().and_then(|m| {
+        if let Message::Load { limits, .. } = m {
+            Some(limits.clone())
+        } else {
+            None
+        }
+    });
+    let worker = Dispatcher::fleet(std::env::current_exe()?, loads, plan);
+    worker.registry.metrics().settings(port, limits.as_ref());
     let app = router(
         App {
             worker: worker.clone(),

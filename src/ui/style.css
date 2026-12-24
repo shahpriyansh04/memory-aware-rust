@@ -24,3 +24,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
 .stale section:not(#playground) h2:after{content:" · Stale";font-size:.88rem}
 meter{display:block;width:100%;height:1.35rem}
 .forecast{border-left:3px dashed var(--accent);padding-left:.6rem;font-style:italic}
+#tools:not([hidden]),#amounts{display:flex;flex-wrap:wrap;gap:.75rem}
+#notice:not(:empty){position:sticky;top:0;padding:.6rem;background:var(--ink);color:var(--paper);z-index:2}
+select{font:inherit;background:var(--panel);color:var(--ink);padding:.54rem .8rem;max-width:100%;border:1px solid var(--line);border-radius:.4rem}
+#estimate{margin-bottom:0}
+#apply:enabled{background:var(--accent);color:var(--panel)}

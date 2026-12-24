@@ -13,16 +13,21 @@
 <h1>Inference monitor</h1>
 <form id="connect"><label>Operator key<input type="password" id="operator" autocomplete="off" required></label><button>Connect</button><button type="button" id="pause" disabled>Pause</button></form>
 <p role="status" id="fresh">Connect to inspect the local worker.</p>
-<section><h2>Worker</h2><div id="worker">No report</div></section>
+<div id="tools" hidden><button type="button" id="metrics">Download metrics</button><button type="button" id="diagnostics">Download diagnostics</button></div>
+<p role="status" id="notice"></p>
+<section><h2>Workers</h2><div id="worker">No report</div></section>
 <section><h2>Memory pools</h2><div id="pools">No report</div></section>
-<section><h2>Groups</h2><div id="groups">No report</div></section>
+<section id="settings" hidden><h2>Memory budget</h2>
+<form id="budget"><div class="full" id="amounts"></div><button id="preview">Preview</button><button type="button" id="apply" disabled>Apply budget</button></form>
+<p id="estimate" role="status">Preview a change before applying it.</p></section>
+<section><h2>Groups</h2><p>Paused groups retain their memory.</p><div id="groups">No report</div></section>
 <section><h2>Active requests</h2><div id="active">No report</div></section>
 <section><h2>Queue</h2><div id="queue">No report</div></section>
 <section id="playground">
 <h2>Playground</h2>
 <form id="chat">
 <label>Client key<input type="password" id="client" autocomplete="off" required></label>
-<label>Model alias<input id="model" required></label>
+<label>Model alias<input id="model" list="aliases" required><datalist id="aliases"></datalist></label>
 <label class="full">Message<textarea id="prompt" rows="3" required></textarea></label>
 <button id="send">Send</button><button type="button" id="stop" disabled>Stop</button>
 </form>
