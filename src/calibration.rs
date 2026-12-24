@@ -34,8 +34,10 @@ fn filename(model: &Model) -> Result<String, String> {
     if model.backend != "mlx" {
         return Err("Only MLX calibration is supported".into());
     }
-    let safe: String = model
-        .alias
+    let safe: String = std::path::Path::new(&model.path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Invalid model path")?
         .chars()
         .take(64)
         .map(|c| {
@@ -48,22 +50,13 @@ fn filename(model: &Model) -> Result<String, String> {
         .collect();
     let digest = format!(
         "{:x}",
-        Sha256::digest(format!("{}\n{}", model.backend, model.alias))
+        Sha256::digest(format!("{}\n{}", model.backend, model.path))
     );
     Ok(format!("{safe}-mlx-{}.json", &digest[..8]))
 }
 
 pub fn path(model: &Model) -> Result<PathBuf, String> {
-    let home = || std::env::var_os("HOME").map(PathBuf::from);
-    let data = if cfg!(target_os = "macos") {
-        home().map(|h| h.join("Library/Application Support/memory-aware-engine/data"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home().map(|h| h.join(".local/share")))
-            .map(|d| d.join("memory-aware-engine"))
-    };
+    let data = crate::platform::data_dir();
     Ok(data
         .ok_or("Missing user data directory")?
         .join("calibration")
@@ -346,12 +339,14 @@ mod tests {
         let mut model = Model {
             backend: "mlx".into(),
             alias: "../x".into(),
-            path: "".into(),
+            path: "/first/x".into(),
             revision: "test".into(),
         };
         let safe = filename(&model).unwrap();
         assert!(!safe.contains('/'));
         model.alias = ".._x".into();
+        assert_eq!(safe, filename(&model).unwrap());
+        model.path = "/other/x".into();
         assert_ne!(safe, filename(&model).unwrap());
     }
 }

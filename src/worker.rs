@@ -113,6 +113,20 @@ pub fn run() -> io::Result<()> {
     };
     emit(state("loading", ""))?;
     let mut cfg = Config {
+        max_padding_percent: limits["max_padding_percent"]
+            .as_u64()
+            .unwrap_or(25)
+            .min(100),
+        comfort_percent: limit(&limits, "comfort_percent", 85).min(100),
+        protect_after_bypasses: limit(&limits, "protect_after_bypasses", 8),
+        timeout_ms: [
+            ("interactive", 30.),
+            ("normal", 120.),
+            ("background", 1800.),
+        ]
+        .map(|(key, default)| {
+            (1000. * limits["queue_timeout_s"][key].as_f64().unwrap_or(default)) as u64
+        }),
         max_active: limit(&limits, "max_active", 8) as usize,
         max_groups: limit(&limits, "max_groups", 3) as usize,
         max_waiting: limit(&limits, "queue_requests", 32) as usize,
@@ -184,13 +198,36 @@ pub fn run() -> io::Result<()> {
     let mut deadline = None;
     let mut mac = platform::Mac::default();
 
+    let simulation = std::env::var_os("ENGINE_FAKE_ROOT")
+        .filter(|_| real.is_none())
+        .map(|root| std::path::PathBuf::from(root).join("pressure"));
+    let delay = std::env::var("ENGINE_FAKE_STEP_S")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|s| (1000. * s) as u64)
+        .unwrap_or(1)
+        .clamp(1, 1000);
     let block = engine.layout();
     loop {
         let now = start.elapsed().as_millis() as u64;
         if heartbeat.is_none_or(|t| now >= t + 500) {
             heartbeat = Some(now);
-            if cfg!(target_os = "macos") && real.is_some() {
-                let r = mac.sample();
+            if (cfg!(target_os = "macos") && real.is_some()) || simulation.is_some() {
+                let r = if let Some(path) = &simulation {
+                    let level = match std::fs::read_to_string(path).unwrap_or_default().trim() {
+                        "normal" => Some(Level::Normal),
+                        "warning" => Some(Level::Warning),
+                        "critical" => Some(Level::Critical),
+                        _ => None,
+                    };
+                    platform::Reading {
+                        footprint: None,
+                        available: Some(12u64 << 30),
+                        signal: level.map(|l| (mac.now_ms(), l)),
+                    }
+                } else {
+                    mac.sample()
+                };
                 let native = match r.level(mac.now_ms()) {
                     Level::Warning => Pressure::Constrained,
                     Level::Critical => Pressure::Critical,
@@ -258,7 +295,7 @@ pub fn run() -> io::Result<()> {
         } else if real.is_some() {
             0
         } else {
-            1
+            delay
         };
         match rx.recv_timeout(Duration::from_millis(wait)) {
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
