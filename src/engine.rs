@@ -134,6 +134,52 @@ struct Job {
     left: u64,
 }
 
+/// First-victim delay across workers, then at most one cancellation per
+/// fresh critical observation. All timestamps use the engine's monotonic clock.
+#[derive(Default)]
+struct Relief {
+    order: u8,
+    started: Option<u64>,
+    last_victim: Option<u64>,
+    sample: Option<u64>,
+    native: Option<u64>,
+    available: Option<u8>,
+    allocation_failed: bool,
+}
+impl Relief {
+    fn reset(&mut self) {
+        self.started = None;
+        self.last_victim = None;
+        self.allocation_failed = false;
+    }
+    fn permitted(&mut self, now: u64, over_budget: bool) -> bool {
+        let start = *self.started.get_or_insert(now);
+        let stale = self.sample.is_none_or(|at| now.saturating_sub(at) > 2000);
+        let urgent =
+            self.allocation_failed || over_budget || stale || self.available.is_none_or(|a| a < 4);
+        let fresh_since = |t: u64| {
+            self.sample.is_some_and(|at| at > t)
+                && (self.available.is_some_and(|a| a < 8) || self.native.is_none_or(|at| at > t))
+        };
+        if let Some(t) = self.last_victim {
+            if !self.allocation_failed
+                && (now.saturating_sub(t) < 250
+                    || (!fresh_since(t) && now.saturating_sub(t) < 2000))
+            {
+                return false;
+            }
+        } else if self.order > 0
+            && !urgent
+            && (now.saturating_sub(start) < u64::from(self.order) * 500 || !fresh_since(start))
+        {
+            return false;
+        }
+        self.last_victim = Some(now);
+        self.allocation_failed = false;
+        true
+    }
+}
+
 pub struct Engine<B> {
     backend: B,
     pub pressure: Pressure,
@@ -150,6 +196,7 @@ pub struct Engine<B> {
     ledger: crate::memory::Ledger,
     reservations: HashMap<u64, crate::memory::Reservation>,
     reasons: BTreeMap<u64, policy::Reason>,
+    relief: Relief,
     closed: bool,
 }
 impl<B: Backend> Engine<B> {
@@ -170,6 +217,7 @@ impl<B: Backend> Engine<B> {
             ledger: Default::default(),
             reservations: Default::default(),
             reasons: Default::default(),
+            relief: Relief::default(),
             closed: false,
         }
     }
@@ -191,11 +239,38 @@ impl<B: Backend> Engine<B> {
     pub fn budget(&self) -> u64 {
         self.cfg.budget
     }
-    pub fn preview_budget(&self, bytes: u64) -> bool {
-        let mut cfg = self.cfg.clone();
-        cfg.budget = bytes;
+    pub fn set_victim_order(&mut self, order: u8) -> bool {
+        if order > 4 {
+            return false;
+        }
+        self.relief.order = order;
+        true
+    }
+    /// Record only newly measured readings, after updating pressure.
+    pub fn pressure_sample(&mut self, at: u64, available: Option<u8>, allocation_failed: bool) {
+        self.relief.sample = Some(at);
+        self.relief.available = available;
+        self.relief.native = None;
+        if allocation_failed {
+            self.pressure = Pressure::Critical;
+        }
+        if self.pressure != Pressure::Critical {
+            self.relief.reset();
+        }
+        self.relief.allocation_failed |= allocation_failed;
+    }
+    pub fn native_signal(&mut self, at: u64) {
+        self.relief.native = Some(at)
+    }
+    pub fn preview(&self, bytes: u64) -> policy::Preview {
         let (used, live) = self.memory();
-        policy::fits(&cfg, &self.groups, used, live)
+        policy::preview(&self.cfg, &self.groups, used, live, bytes)
+    }
+    pub fn projected_peak(&self) -> Option<u64> {
+        self.preview(self.budget()).projected_peak
+    }
+    pub fn preview_budget(&self, bytes: u64) -> bool {
+        self.preview(bytes).safe
     }
     pub fn apply_budget(&mut self, bytes: u64) -> bool {
         if !self.preview_budget(bytes) {
@@ -317,6 +392,15 @@ impl<B: Backend> Engine<B> {
     pub fn cancel(&mut self, id: u64) {
         self.finish(id, "canceled_client")
     }
+    pub fn cancel_with_reason(&mut self, id: u64, reason: &str) {
+        match reason {
+            "canceled_operator"
+            | "canceled_shutdown"
+            | "canceled_slow_consumer"
+            | "canceled_pressure" => self.finish(id, reason),
+            _ => self.cancel(id),
+        }
+    }
     fn finish(&mut self, id: u64, kind: &str) {
         let Some(job) = self.jobs.remove(&id) else {
             return;
@@ -388,6 +472,9 @@ impl<B: Backend> Engine<B> {
         self.emit(id, "admitted")
     }
     pub fn tick(&mut self, now_ms: u64) -> Vec<Event> {
+        if self.pressure != Pressure::Critical || self.is_idle() {
+            self.relief.reset();
+        }
         if !self.is_idle() {
             self.dispatch(now_ms)
         }
@@ -413,7 +500,11 @@ impl<B: Backend> Engine<B> {
             self.finish(id, "reject_budget")
         }
         if let Some(id) = d.victim {
-            self.finish(id, "canceled_pressure");
+            if self.relief.permitted(now, used > self.budget()) {
+                self.finish(id, "canceled_pressure");
+            } else {
+                self.reasons.remove(&id);
+            }
             return;
         }
         if matches!(self.pressure, Pressure::Critical | Pressure::Unknown) {
@@ -609,5 +700,101 @@ mod controls {
         assert_eq!(s.push("hello🐈e"), ("hello".into(), false));
         assert_eq!(s.push("nd!"), ("".into(), true));
         assert_eq!(s.flush(), "");
+    }
+}
+
+#[cfg(test)]
+mod relief_tests {
+    use super::*;
+    fn critical(order: u8) -> Engine<Fake> {
+        let mut e = Engine::new(Fake::default(), Config::default());
+        for i in 1..=3 {
+            e.submit(i, "c", Class::Normal, vec![1; 512], 32, 0)
+                .unwrap();
+        }
+        e.tick(0);
+        assert!(e.set_victim_order(order));
+        e.pressure = Pressure::Critical;
+        e.pressure_sample(1, Some(6), false);
+        e
+    }
+    fn victims(e: &mut Engine<Fake>, ms: u64) -> usize {
+        e.tick(ms)
+            .iter()
+            .filter(|event| event.kind == "canceled_pressure")
+            .count()
+    }
+    #[test]
+    fn stagger_and_require_another_reading() {
+        for order in 0..=4 {
+            let mut e = critical(order);
+            assert!(!e.set_victim_order(5));
+            let deadline = 1 + 500 * u64::from(order);
+            if order != 0 {
+                assert_eq!(victims(&mut e, 1), 0);
+                assert_eq!(victims(&mut e, deadline - 1), 0);
+                assert_eq!(victims(&mut e, deadline), 0);
+                e.pressure_sample(deadline, Some(7), false);
+            }
+            assert_eq!(victims(&mut e, deadline), 1);
+            assert_eq!(victims(&mut e, deadline + 500), 0);
+            e.pressure_sample(deadline + 501, Some(7), false);
+            assert_eq!(victims(&mut e, deadline + 501), 1);
+        }
+    }
+    #[test]
+    fn stale_native_signal_does_not_trigger_cancel() {
+        let mut e = critical(1);
+        e.pressure_sample(1, Some(25), false);
+        e.native_signal(1);
+        assert_eq!(victims(&mut e, 1), 0);
+        e.pressure_sample(501, Some(24), false);
+        e.native_signal(1);
+        assert_eq!(victims(&mut e, 501), 0);
+        e.native_signal(501);
+        assert_eq!(victims(&mut e, 501), 1);
+    }
+    #[test]
+    fn emergencies_skip_delay() {
+        for available in [None, Some(3)] {
+            let mut e = critical(4);
+            assert_eq!(victims(&mut e, 1), 0);
+            e.pressure_sample(2, available, false);
+            assert_eq!(victims(&mut e, 2), 1);
+        }
+        let mut e = critical(4);
+        e.pressure_sample(1, Some(15), true);
+        assert_eq!(victims(&mut e, 1), 1);
+        let mut e = critical(4);
+        e.backend_mut().spike = u64::MAX;
+        assert_eq!(victims(&mut e, 1), 1);
+        let mut e = critical(4);
+        assert_eq!(victims(&mut e, 2002), 1);
+    }
+    #[test]
+    fn recovery_cancels_wait() {
+        let mut e = critical(2);
+        assert_eq!(victims(&mut e, 1), 0);
+        e.pressure = Pressure::Constrained;
+        assert_eq!(victims(&mut e, 20), 0);
+        e.pressure = Pressure::Critical;
+        e.pressure_sample(1200, Some(5), false);
+        assert_eq!(victims(&mut e, 1200), 0);
+    }
+    #[test]
+    fn preview_is_non_mutating_and_cancel_preserves_operator_reason() {
+        let mut e = critical(1);
+        let before = e.budget();
+        let preview = e.preview(1);
+        assert!(!preview.safe);
+        assert_eq!(preview.blockers, [1, 2, 3]);
+        assert!(preview.projected_peak.unwrap() > 1);
+        assert!(e.projected_peak().unwrap() <= before);
+        assert_eq!(e.budget(), before);
+        e.cancel_with_reason(1, "canceled_operator");
+        e.cancel_with_reason(2, "canceled_shutdown");
+        let events = e.tick(1);
+        assert_eq!(events[0].kind, "canceled_operator");
+        assert_eq!(events[1].kind, "canceled_shutdown");
     }
 }

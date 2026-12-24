@@ -1,5 +1,5 @@
 //! Version 1 worker. The engine owns scheduling. Tokenization and input run
-//! on a bounded reader thread. The MLX session serializes device operations.
+//! on separate threads. The MLX session serializes device operations.
 use crate::{
     engine::{Advance, Backend, Engine, Fake, StopFilter},
     mlx::MlxBackend,
@@ -7,7 +7,7 @@ use crate::{
     policy::{Class, Config, Pressure},
     protocol::{
         Message::{self, *},
-        receive, send,
+        send,
     },
 };
 use serde_json::{Value, json};
@@ -90,29 +90,24 @@ fn sampling_params(v: &Value) -> Option<(f32, f32)> {
 fn class(s: &str) -> Option<Class> {
     serde_json::from_value(json!(s)).ok()
 }
-fn reply(call_id: String, generation: u64, error: Option<&str>) -> Message {
-    Reply {
-        call_id,
-        generation: Some(generation),
-        error: error.map(String::from),
-        message: String::new(),
-        projected: Default::default(),
-        blockers: vec![],
-    }
+mod intake;
+fn refused(reason: &str) -> ! {
+    let _ = emit(state("failed", reason));
+    std::process::exit(3)
 }
 fn limit(v: &Value, k: &str, default: u64) -> u64 {
     v[k].as_u64().filter(|n| *n > 0).unwrap_or(default)
 }
 pub fn run() -> io::Result<()> {
-    if !matches!(receive(io::stdin())?, Hello) {
-        return Err(io::Error::other("expected hello"));
-    }
-    emit(Hello)?;
+    let intake = Arc::new(intake::Intake::default());
+    let (tx, rx) = mpsc::channel();
+    let jobs = intake.start(tx.clone());
     let Load {
         model,
         budgets,
         limits,
-    } = receive(io::stdin())?
+        victim_order,
+    } = rx.recv().map_err(io::Error::other)?.0
     else {
         return Err(io::Error::other("expected load"));
     };
@@ -125,23 +120,30 @@ pub fn run() -> io::Result<()> {
         max_waiting_tokens: limit(&limits, "queue_prompt_tokens", 131072),
         ..Default::default()
     };
-    if let Some(b) = budgets.and_then(|b| b.values().min().copied()) {
-        cfg.budget = b
-    }
+    cfg.chunk = limit(&limits, "chunk_tokens", 256);
+    cfg.constrained_chunk = limit(&limits, "constrained_chunk_tokens", 64);
+    cfg.reserve_tokens = limit(&limits, "reserve_prompt_tokens", 2048).saturating_add(limit(
+        &limits,
+        "reserve_output_tokens",
+        512,
+    ));
+    cfg.budget = crate::budgets::unified(model.backend == "fake", budgets.as_ref())
+        .unwrap_or_else(|e| refused(&e));
     let mut context = 32768;
     let mut real = None;
     let device = match model.backend.as_str() {
         "fake" => Device::Sim(Fake::default()),
         "mlx" => {
-            let margin = cfg.budget.div_ceil(10).max(384 << 20);
-            let room = cfg
-                .budget
-                .saturating_sub(margin.saturating_add(cfg.temporary));
-            let d = match MlxBackend::load(model.path.as_ref(), room) {
-                Ok(d) => d,
-                Err(e) => return emit(state("failed", &e)),
-            };
+            cfg.calibration =
+                Some(crate::calibration::find(&model).unwrap_or_else(|e| refused(&e)));
+            crate::budgets::check_load_peak(&model, cfg.budget).unwrap_or_else(|e| refused(&e));
+            let mut d = MlxBackend::load(model.path.as_ref(), cfg.budget).unwrap_or_else(|_| {
+                refused("Could not load the model. Check its files and MLX installation.")
+            });
+            crate::budgets::warm_up(&mut d, cfg.chunk)
+                .unwrap_or_else(|_| refused("Model warm-up failed."));
             context = d.context();
+            cfg.reserve_tokens = cfg.reserve_tokens.min(context);
             cfg.baseline = d.memory().0;
             cfg.bytes_per_token = d.bytes_per_token();
             cfg.block = d.block_tokens();
@@ -149,70 +151,44 @@ pub fn run() -> io::Result<()> {
             real = Some(d.clone());
             Device::Real(d, BTreeMap::new())
         }
-        _ => return emit(state("failed", "unknown backend")),
+        _ => refused("Unknown backend."),
     };
     if !crate::policy::fits(&cfg, &[], cfg.baseline, 0) {
-        return emit(state("failed", "unsafe budget"));
+        refused("Unsafe budget.");
     }
     let baseline = cfg.baseline;
     let bpt = cfg.bytes_per_token;
-    emit(Ready {
-        model: json!({"alias":model.alias,"context_tokens":context,"geometry":{"layout":"dense","bytes_per_token":bpt,"block_tokens":cfg.block,"pool":"unified"}}),
-    })?;
+    let block_tokens = cfg.block;
     let mut engine = Engine::new(device, cfg);
     engine.context = context;
-    let (tx, rx) = mpsc::sync_channel(8);
-    let tokenizer = real.clone();
-    thread::spawn(move || {
-        while let Ok(msg) = receive(io::stdin()) {
-            let prompt = if let Submit { ref messages, .. } = msg {
-                if messages.is_empty()
-                    || messages
-                        .iter()
-                        .any(|m| !matches!(m.role.as_str(), "user" | "assistant" | "system"))
-                {
-                    Err("invalid chat".into())
-                } else if let Some(d) = &tokenizer {
-                    d.lock().unwrap().render(
-                        &messages
-                            .iter()
-                            .map(|m| (m.role.clone(), m.content.clone()))
-                            .collect::<Vec<_>>(),
-                    )
-                } else {
-                    Ok(messages
-                        .iter()
-                        .flat_map(|m| m.content.bytes().map(u32::from))
-                        .collect())
-                }
-            } else {
-                Ok(vec![])
-            };
-            if tx.send((msg, prompt)).is_err() {
-                break;
-            }
-        }
-    });
+    assert!(engine.set_victim_order(victim_order));
+    intake.tokenize(jobs, tx, real.clone());
+    emit(Ready {
+        model: json!({"alias":model.alias,"context_tokens":context,"geometry":{"layout":"dense","bytes_per_token":bpt,"block_tokens":block_tokens,"pool":"unified"}}),
+    })?;
+    emit(state("ready", ""))?;
     let start = Instant::now();
     let mut heartbeat = None;
     let mut recovery = crate::policy::Recovery::default();
     let mut trial = false;
     let mut missing = vec![];
-    let total = platform::physical_bytes();
+    let total = if real.is_none() {
+        Some(24_u64 << 30)
+    } else {
+        platform::physical_bytes()
+    };
     let mut available = None;
-    let mut generation = 0;
+    let generation = 1;
     let mut seq = 0;
     let mut streams = BTreeMap::<u64, Stream>::new();
     let mut deadline = None;
     let mut mac = platform::Mac::default();
-    let mut versions = BTreeMap::new();
+
     let block = engine.layout();
     loop {
         let now = start.elapsed().as_millis() as u64;
         if heartbeat.is_none_or(|t| now >= t + 500) {
-            if heartbeat.replace(now).is_some() {
-                emit(Heartbeat)?;
-            }
+            heartbeat = Some(now);
             if cfg!(target_os = "macos") && real.is_some() {
                 let r = mac.sample();
                 let native = match r.level(mac.now_ms()) {
@@ -243,6 +219,10 @@ pub fn run() -> io::Result<()> {
                     native,
                     trial,
                 );
+                engine.pressure_sample(now, percent, false);
+                if let Some((t, Level::Critical)) = r.signal {
+                    engine.native_signal(now.saturating_sub(mac.now_ms().saturating_sub(t)));
+                }
                 trial = false;
                 if matches!(engine.pressure, Pressure::Constrained | Pressure::Critical)
                     && let Some(model) = &real
@@ -327,64 +307,13 @@ pub fn run() -> io::Result<()> {
                             emit(fail(request_id, "invalid_request", None))?
                         }
                     }
-                    Cancel { request_id, .. } => {
+                    Cancel { request_id, reason } => {
                         if let Some(id) = lookup(&request_id) {
-                            engine.cancel(id)
+                            engine.cancel_with_reason(
+                                id,
+                                reason.as_deref().unwrap_or("canceled_client"),
+                            )
                         }
-                    }
-                    SetClass {
-                        request_id,
-                        call_id,
-                        service_class,
-                    } => {
-                        let ok = lookup(&request_id)
-                            .zip(class(&service_class))
-                            .is_some_and(|(i, c)| engine.set_class(i, c));
-                        emit(reply(call_id, generation, (!ok).then_some("invalid_state")))?
-                    }
-                    PauseGroup {
-                        ref call_id,
-                        group_id,
-                        version,
-                    }
-                    | ResumeGroup {
-                        ref call_id,
-                        group_id,
-                        version,
-                    } => {
-                        let v = versions.entry(group_id).or_insert(1);
-                        let err = if version != *v {
-                            Some("stale_version")
-                        } else if engine.pause_group(group_id, matches!(msg, PauseGroup { .. })) {
-                            *v += 1;
-                            None
-                        } else {
-                            Some("invalid_state")
-                        };
-                        emit(reply(call_id.clone(), generation, err))?
-                    }
-                    PreviewBudget {
-                        ref call_id,
-                        ref budgets,
-                        generation: g,
-                    }
-                    | ApplyBudget {
-                        ref call_id,
-                        ref budgets,
-                        generation: g,
-                    } => {
-                        let b = budgets.values().min().copied().unwrap_or(0);
-                        let err = if g != generation {
-                            Some("stale_version")
-                        } else if !engine.preview_budget(b) {
-                            Some("unsafe_budget")
-                        } else {
-                            if matches!(msg, ApplyBudget { .. }) && engine.apply_budget(b) {
-                                generation += 1;
-                            }
-                            None
-                        };
-                        emit(reply(call_id.clone(), generation, err))?
                     }
                     GetStatus { call_id } => {
                         let mut requests = vec![];
@@ -406,7 +335,7 @@ pub fn run() -> io::Result<()> {
                         }
                         for g in engine.groups() {
                             let charge = block.price(g.rows.iter().map(|r| r.positions()));
-                            groups.push(json!({"id":g.id,"service_class":g.rows[0].class,"version":versions.get(&g.id).copied().unwrap_or(1),"paused":engine.paused(g.id),"request_ids":g.rows.iter().map(|r|&streams[&r.id].id).collect::<Vec<_>>(),"reserved":{"unified":charge.positions.saturating_mul(bpt)},"padding_percent":100.*charge.wasted as f64/charge.positions.max(1) as f64}));
+                            groups.push(json!({"id":g.id,"service_class":g.rows[0].class,"version":1,"paused":engine.paused(g.id),"request_ids":g.rows.iter().map(|r|&streams[&r.id].id).collect::<Vec<_>>(),"reserved":{"unified":charge.positions.saturating_mul(bpt)},"padding_percent":100.*charge.wasted as f64/charge.positions.max(1) as f64}));
                         }
                         let state = if deadline.is_some() {
                             "draining"
@@ -434,11 +363,15 @@ pub fn run() -> io::Result<()> {
                             "state":state,"state_reason":"","model":model.alias,"generation":generation,
                             "pressure":pressure,"pressure_source":source,"missing_sensors":missing,
                             "requests":requests,"groups":groups,
-                            "pools":[{"id":"unified","kind":"unified","total":total.unwrap_or(engine.budget()),"budget":engine.budget(),"baseline":baseline,"in_use":engine.memory().0,"reserved":engine.reserved_positions().saturating_mul(bpt),"available":available}]
+                            "pools":[{"id":"unified","kind":"unified","total":total.unwrap_or(engine.budget()),"budget":engine.budget(),"baseline":baseline,"in_use":engine.memory().0,"reserved":engine.reserved_positions().saturating_mul(bpt),"available":available,"projected_peak":engine.projected_peak()}]
                             }),
                         })?
                     }
                     Drain { grace_s } => {
+                        let waiting: Vec<_> = engine.waiting().iter().map(|r| r.id).collect();
+                        for id in waiting {
+                            engine.cancel_with_reason(id, "canceled_shutdown");
+                        }
                         deadline = Some(now.saturating_add((grace_s * 1000.) as u64));
                         emit(state("draining", ""))?
                     }
@@ -531,6 +464,7 @@ pub fn run() -> io::Result<()> {
                         "reject_context" => "context_exceeded",
                         "reject_queue_full" => "queue_full",
                         "expired" => "queue_expired",
+                        "canceled_shutdown" => "draining",
                         c if c.starts_with("canceled") => "request_canceled",
                         _ => "engine_error",
                     };
@@ -547,6 +481,7 @@ pub fn run() -> io::Result<()> {
             }
         }
         if fatal {
+            intake.fail_pending();
             return Err(io::Error::other("backend stopped"));
         }
     }

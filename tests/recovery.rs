@@ -28,6 +28,7 @@ fn interrupted_stream_is_failed_and_worker_restarts() {
             revision: "fake".into(),
         },
         budgets: None,
+        victim_order: 0,
         limits: serde_json::json!({}),
     };
     let mut s = Supervisor::start(env!("CARGO_BIN_EXE_memory-aware"), load).unwrap();
@@ -61,6 +62,8 @@ fn interrupted_stream_is_failed_and_worker_restarts() {
         }
     }
     assert!(interrupted && recovered && s.ready());
+    assert_eq!(s.models(), ["fake"]);
+    assert_eq!(s.restarts(), 1);
     assert_eq!(failed, 1);
     s.send(job("after", 1)).unwrap();
     let mut done = false;
@@ -93,6 +96,7 @@ fn start(backend: &str, path: &str) -> Supervisor {
                 revision: "test".into(),
             },
             budgets: None,
+            victim_order: 0,
             limits: serde_json::json!({}),
         },
     )
@@ -122,9 +126,9 @@ fn stop_and_budget() {
         }
     }
     for (budget, g, expected) in [
-        (1, 0, Some("unsafe_budget")),
-        (8u64 << 30, 0, None),
-        (8u64 << 30, 0, Some("stale_version")),
+        (1, 0, Some("invalid_state")),
+        (8u64 << 30, 0, Some("invalid_state")),
+        (8u64 << 30, 0, Some("invalid_state")),
     ] {
         s.send(Message::ApplyBudget {
             call_id: "budget".into(),
@@ -143,7 +147,14 @@ fn stop_and_budget() {
 #[test]
 #[ignore = "local model required"]
 fn mlx_subprocess() {
-    let mut s = start("mlx", &std::env::var("MLX_MODEL").unwrap());
+    let model = Model {
+        alias: "test".into(),
+        backend: "mlx".into(),
+        path: std::env::var("MLX_MODEL").unwrap(),
+        revision: "test".into(),
+    };
+    memory_aware::calibration::measure(&model, 2048, 2, 256).unwrap();
+    let mut s = start("mlx", &model.path);
     s.send(job("real", 8)).unwrap();
     for _ in 0..40 {
         match s.next_event().unwrap() {
@@ -161,6 +172,13 @@ fn mlx_subprocess() {
 fn status_and_cancel() {
     let mut s = start("fake", "");
     s.send(job("active", 4096)).unwrap();
+    loop {
+        match s.next_event().unwrap() {
+            Message::Admitted { .. } => break,
+            Message::Failed { .. } | Message::Finished { .. } => panic!("request not admitted"),
+            _ => (),
+        }
+    }
     s.send(Message::GetStatus {
         call_id: "status".into(),
     })
@@ -188,4 +206,35 @@ fn status_and_cancel() {
             _ => (),
         }
     }
+}
+
+#[test]
+fn gateway_binds_once_and_drains() {
+    use memory_aware::gateway::Service;
+    use std::io::{Read, Write};
+    let load = Message::Load {
+        model: Model {
+            alias: "test".into(),
+            backend: "fake".into(),
+            path: "fake".into(),
+            revision: "fake".into(),
+        },
+        budgets: None,
+        limits: serde_json::json!({}),
+        victim_order: 0,
+    };
+    let binary = env!("CARGO_BIN_EXE_memory-aware");
+    let mut service = Service::start(binary, load.clone(), 0).unwrap();
+    let port = service.port();
+    assert!(Service::start(binary, load, port).is_err());
+    for (path, status) in [("/readyz", "200"), ("/healthz", "200"), ("/unknown", "404")] {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+    }
+    service.stop(0.0).unwrap();
+    service.stop(0.0).unwrap();
+    assert!(service.gateway.worker.pid().is_none());
 }

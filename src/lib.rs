@@ -2,6 +2,8 @@ pub mod platform;
 pub mod protocol;
 include!(concat!(env!("OUT_DIR"), "/registry.rs"));
 pub mod bench;
+pub mod budgets;
+pub mod calibration;
 pub mod engine;
 pub mod gateway;
 pub mod memory;

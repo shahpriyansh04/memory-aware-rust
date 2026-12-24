@@ -326,3 +326,14 @@ mod tests {
         assert!(mac.sample().signal.is_none())
     }
 }
+
+/// Backend device pools, rather than installed hardware, determine the
+/// accounting domain of OS memory.
+pub fn system_pool(separate_gpu: bool) -> &'static str {
+    if separate_gpu { "host" } else { "unified" }
+}
+#[test]
+fn discrete_backend_keeps_host_and_device_separate() {
+    assert_eq!(system_pool(true), "host");
+    assert_eq!(system_pool(false), "unified");
+}

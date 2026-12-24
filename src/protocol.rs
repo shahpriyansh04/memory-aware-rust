@@ -26,6 +26,8 @@ pub enum Message {
         budgets: Option<Budgets>,
         #[serde(default)]
         limits: Value,
+        #[serde(default)]
+        victim_order: u8,
     },
     Submit {
         request_id: String,
@@ -144,7 +146,17 @@ pub fn send(mut w: impl Write, message: Message) -> io::Result<()> {
     w.write_all(&bytes)?;
     w.flush()
 }
-pub fn receive(mut r: impl Read) -> io::Result<Message> {
+pub fn receive(r: impl Read) -> io::Result<Message> {
+    let (version, msg) = read_frame(r)?;
+    if version != 1 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "expected protocol version 1",
+        ));
+    }
+    Ok(msg)
+}
+pub(crate) fn read_frame(mut r: impl Read) -> io::Result<(u32, Message)> {
     let mut head = [0; 4];
     r.read_exact(&mut head)?;
     let n = u32::from_be_bytes(head) as usize;
@@ -154,13 +166,17 @@ pub fn receive(mut r: impl Read) -> io::Result<Message> {
     let mut body = vec![0; n];
     r.read_exact(&mut body)?;
     let frame: Envelope = serde_json::from_slice(&body)?;
-    if frame.protocol_version != 1 {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "expected protocol version 1",
-        ));
+    if matches!(
+        frame.message,
+        Message::Load {
+            victim_order: 5..,
+            ..
+        }
+    ) || matches!(frame.message,Message::Drain{grace_s} if grace_s<0.)
+    {
+        return Err(io::Error::from(ErrorKind::InvalidData));
     }
-    Ok(frame.message)
+    Ok((frame.protocol_version, frame.message))
 }
 pub trait WorkerClient {
     fn exchange(&mut self, request: Message) -> io::Result<Vec<Message>>;

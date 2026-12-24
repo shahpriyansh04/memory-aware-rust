@@ -391,6 +391,36 @@ impl Ord for Ratio {
     }
 }
 
+/// Hypothetical budget for the primary pool. Active rows remain charged,
+/// including paused groups. Missing calibration is never reported as zero.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Preview {
+    pub projected_peak: Option<u64>,
+    pub safe: bool,
+    pub blockers: Vec<u64>,
+}
+
+pub fn preview(cfg: &Config, groups: &[Group], used: u64, live: u64, budget: u64) -> Preview {
+    let mut view = View::new(cfg, used, live);
+    view.pool.budget = budget;
+    let positions = groups
+        .iter()
+        .try_fold(0u64, |sum, g| sum.checked_add(cfg.cost(g)));
+    let pricing = positions.zip(cfg.lifetime(groups, cfg.chunk));
+    let projected_peak = pricing.map(|(k, t)| view.pool.peak(cfg.dense(k), t));
+    let safe = pricing.is_some_and(|(k, t)| view.score(k, t).is_some());
+    let mut blockers = Vec::new();
+    if !safe {
+        blockers.extend(groups.iter().flat_map(|g| g.rows.iter().map(|r| r.id)));
+        blockers.sort_unstable();
+    }
+    Preview {
+        projected_peak,
+        safe,
+        blockers,
+    }
+}
+
 pub fn fits(cfg: &Config, groups: &[Group], used: u64, live: u64) -> bool {
     View::new(cfg, used, live)
         .score_groups(groups, false)
