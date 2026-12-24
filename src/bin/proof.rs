@@ -34,10 +34,24 @@ fn replay(
     } else {
         MlxBackend::load(path, cfg.budget)?
     };
+    let inputs: std::collections::BTreeMap<String, Vec<u32>> = if trace == "paired" {
+        serde_json::from_str(include_str!("../../bench/paired/prompts.json"))
+            .map_err(|e| e.to_string())?
+    } else {
+        Default::default()
+    };
     let mut prompts = vec![];
     for req in requests {
         if req.prompt_tokens as u64 + req.max_output_tokens > device.context() {
             return Err("trace exceeds model context".into());
+        }
+        if trace == "paired" {
+            let tokens = inputs.get(&req.id).ok_or("missing paired prompt")?;
+            if tokens.len() != req.prompt_tokens {
+                return Err("paired prompt length mismatch".into());
+            }
+            prompts.push(tokens.clone());
+            continue;
         }
         let base = device.render(&[(
             "user".into(),
@@ -129,14 +143,16 @@ fn replay(
             match e.kind.as_str() {
                 "delta" => {
                     t.output.extend(e.tokens);
-                    if t.first_text_s.is_none()
+                    // For paired engine measurements, include decoding on every
+                    // step, matching the original engine's streaming workload.
+                    if (trace == "paired" || t.first_text_s.is_none())
                         && !engine
                             .backend_mut()
                             .decode(&t.output)?
                             .trim_end_matches('�')
                             .is_empty()
                     {
-                        t.first_text_s = Some(elapsed());
+                        t.first_text_s.get_or_insert_with(elapsed);
                     }
                 }
                 "admitted" | "queued" | "chunk" => {}
@@ -185,7 +201,7 @@ fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .ok_or("usage: proof MODEL_DIR [all|smoke|uniform|mixed|padding-heavy] [RUNS]")?;
+        .ok_or("usage: proof MODEL_DIR [all|paired|smoke|uniform|mixed|padding-heavy] [RUNS]")?;
     let mode = args.next().unwrap_or("all".into());
     let runs = args
         .next()
@@ -194,6 +210,15 @@ fn main() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if runs == 0 {
         return Err("runs must be positive".into());
+    }
+    if mode == "paired" {
+        let t: memory_aware::bench::Trace =
+            serde_json::from_str(include_str!("../../bench/paired/trace.json"))
+                .map_err(|e| e.to_string())?;
+        for run in 0..runs {
+            replay(Path::new(&path), "paired", "engine", run, &t.requests)?;
+        }
+        return Ok(());
     }
     let traces = match mode.as_str() {
         "all" => vec!["mixed", "uniform", "padding-heavy"],
