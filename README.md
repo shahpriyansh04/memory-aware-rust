@@ -50,8 +50,32 @@ The included [fixture](tests/fixtures/README.md) exercises cache measurement, gr
 - [Policy](src/policy.rs) accepts text-free snapshots and emits placements, reasons, pressure actions and the next group. [Memory](src/memory.rs) supports dense rectangles, cell counts, calibrated operation costs and two-phase release.
 - [Engine](src/engine.rs) owns the backend, reservations and events. [Platform](src/platform.rs) reads macOS footprint, VM statistics and pressure independently of generation.
 - [Gateway](src/gateway.rs) starts a [supervisor](src/supervisor.rs). Drive `next_event` continuously for crash detection, terminal failures and restart. [Recovery tests](tests/recovery.rs) show submission, control calls and drain. The worker command expects binary frames on stdin. Each frame has a four-byte big-endian length followed by protocol v1 JSON.
-- Health and readiness probes are library functions. The HTTP chat service comes later. Live MLX generation uses the dense cache layout. Cell pricing is covered by the memory model. The active worker currently uses a single unified budget and a default temporary allowance. Calibrate the target device before relying on capacity estimates.
+- The [local service](src/app.rs) exposes health and readiness, OpenAI-compatible chat, request inspection and the operator page. The live worker uses a unified budget and dense cache layout.
 
-## Validation status
+## Try the local service
 
-The first nine packages cover contracts, policy, accounting, MLX, trace replay, macOS sensors, the engine, the proof benchmark and worker recovery. This is a working implementation with open acceptance work. Full Python contract parity, model-scale pressure tests and the hardware gate remain open. CI runs release tests with the fake backend on Linux, macOS and Windows. Real MLX tests require the environment above.
+On Linux or macOS, create one key per client. Keep the printed values private. The operator key is shown once and can be rotated with `key reset-admin`.
+
+```sh
+export PATH="$PWD/target/release:$PATH"
+memory-aware key show-admin
+memory-aware key create editor --class interactive
+memory-aware serve fake --port 9000
+```
+
+Open http://127.0.0.1:9000/ and connect with the operator key. Use the editor key as the bearer token for an OpenAI client with base URL `http://127.0.0.1:9000/v1` and model `fake`. The simulated model returns deterministic text. Stop with Ctrl+C.
+
+To use the optional MLX backend, install its dependencies as described above. The following example downloads roughly 880 MB. Run calibration on the intended device. Repeat it for other row counts and lengths to extend the measured table.
+
+```sh
+memory-aware doctor
+memory-aware catalog
+memory-aware pull coder-1.5b --backend mlx
+memory-aware list
+memory-aware calibrate coder-1.5b --positions 2048 --rows 4
+memory-aware serve coder-1.5b --port 9000 --budget auto
+```
+
+Pass `--config FILE` for TOML settings. Command-line settings override `ENGINE_SETTING_*` environment variables, which override the file. A numeric budget is in MiB. Models, keys, calibration and default settings live under `$XDG_DATA_HOME/memory-aware` (Linux default `~/.local/share/memory-aware`) or `~/Library/Application Support/memory-aware` on macOS. The Rust service uses its own data directory.
+
+See the [implementation comparison](docs/parity.md) for verification scope, backend dependencies and open hardware gates.

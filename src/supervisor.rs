@@ -136,6 +136,7 @@ pub struct Supervisor {
     deadline: Option<Instant>,
     permanent: bool,
     failures: u8,
+    heard: Instant,
 }
 fn fatal(e: &Error) -> bool {
     matches!(
@@ -156,6 +157,7 @@ impl Supervisor {
             unreachable!()
         };
         let alias = model.alias.clone();
+        let limits = limits.get("intake").unwrap_or(limits);
         let jobs = limits["tokenization_jobs"].as_u64().unwrap_or(2).max(1) as usize;
         let waiting_bodies = limits["waiting_bodies"].as_u64().unwrap_or(8) as usize;
         let mut starts = 0;
@@ -194,6 +196,7 @@ impl Supervisor {
             deadline: None,
             permanent: false,
             failures: 0,
+            heard: Instant::now(),
         })
     }
     pub fn ready(&self) -> bool {
@@ -203,6 +206,12 @@ impl Supervisor {
     }
     pub fn state(&self) -> &str {
         &self.state
+    }
+    pub fn intake_config(&self) -> serde_json::Value {
+        let Message::Load { limits, .. } = &self.load else {
+            unreachable!()
+        };
+        limits.get("intake").unwrap_or(limits).clone()
     }
     pub fn models(&self) -> &[String] {
         std::slice::from_ref(&self.alias)
@@ -429,6 +438,12 @@ impl Supervisor {
     }
     /// Returns one event. After a stopped state, further reads return NotConnected.
     pub fn next_event(&mut self) -> io::Result<Message> {
+        self.poll_event(TIMEOUT)
+    }
+    pub fn clients(&self) -> BTreeSet<String> {
+        self.clients.values().cloned().collect()
+    }
+    pub fn poll_event(&mut self, interval: Duration) -> io::Result<Message> {
         if let Some(m) = self.events.pop_front() {
             return Ok(m);
         }
@@ -442,6 +457,7 @@ impl Supervisor {
             return match Process::start(&self.binary, self.load.clone()) {
                 Ok((p, ready)) => {
                     self.started = Instant::now();
+                    self.heard = self.started;
                     self.state = "ready".into();
                     self.failures = 0;
                     self.due = self.started + Duration::from_secs(5);
@@ -484,8 +500,12 @@ impl Supervisor {
         {
             self.probe = Some(now);
         }
-        match p.read(timeout) {
+        match p.read(timeout.min(interval)) {
+            Err(e) if e.kind() == ErrorKind::TimedOut && self.heard.elapsed() < TIMEOUT => {
+                Ok(Message::Heartbeat)
+            }
             Ok(m) => {
+                self.heard = Instant::now();
                 match &m {
                     Message::Queued { request_id, .. }
                     | Message::Admitted { request_id, .. }

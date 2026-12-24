@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inference monitor · Memory Aware</title>
+<link rel="stylesheet" href="/ui/style.css">
+<script src="/ui/app.js" defer></script>
+</head>
+<body>
+<header><strong>◩ &nbsp; MEMORY AWARE</strong><a href="#playground">Playground ↓</a></header>
+<main>
+<h1>Inference monitor</h1>
+<form id="connect"><label>Operator key<input type="password" id="operator" autocomplete="off" required></label><button>Connect</button><button type="button" id="pause" disabled>Pause</button></form>
+<p role="status" id="fresh">Connect to inspect the local worker.</p>
+<section><h2>Worker</h2><div id="worker">No report</div></section>
+<section><h2>Memory pools</h2><div id="pools">No report</div></section>
+<section><h2>Groups</h2><div id="groups">No report</div></section>
+<section><h2>Active requests</h2><div id="active">No report</div></section>
+<section><h2>Queue</h2><div id="queue">No report</div></section>
+<section id="playground">
+<h2>Playground</h2>
+<form id="chat">
+<label>Client key<input type="password" id="client" autocomplete="off" required></label>
+<label>Model alias<input id="model" required></label>
+<label class="full">Message<textarea id="prompt" rows="3" required></textarea></label>
+<button id="send">Send</button><button type="button" id="stop" disabled>Stop</button>
+</form>
+<p role="status" id="progress">Ready for a message.</p><pre id="reply" tabindex="0" aria-label="Model reply"></pre>
+</section>
+</main></body></html>

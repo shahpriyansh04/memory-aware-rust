@@ -29,16 +29,18 @@ impl Capacity<'_> {
         } else {
             75
         });
-        ((1024 * MIB).min(max), max)
+        (1024 * MIB, max / MIB * MIB)
     }
     pub fn automatic(&self) -> u64 {
-        let (min, max) = self.allowed();
-        match self.kind {
+        self.automatic_for(false)
+    }
+    fn automatic_for(&self, beside_gpu: bool) -> u64 {
+        (match self.kind {
             Kind::Unified => self.percent(50),
             Kind::Device => self.percent(80).saturating_sub(self.used_by_others),
-            Kind::Host => self.percent(25),
-        }
-        .clamp(min, max)
+            Kind::Host => self.percent(if beside_gpu { 25 } else { 50 }),
+        }) / MIB
+            * MIB
     }
 }
 
@@ -52,6 +54,39 @@ fn grouped(value: u64) -> String {
         output.push(ch);
     }
     output
+}
+
+/// Convert a user setting expressed in MiB to validated byte budgets.
+pub fn from_setting(
+    pools: &[Capacity<'_>],
+    setting: &serde_json::Value,
+) -> Result<Budgets, String> {
+    if setting == "auto" {
+        return choose_budgets(pools, None);
+    }
+    let bytes = |v: &serde_json::Value| {
+        v.as_u64()
+            .and_then(|n| n.checked_mul(MIB))
+            .ok_or("Expected a whole number of MiB.")
+    };
+    let mut requested = Budgets::new();
+    if let Some(table) = setting.as_object() {
+        for (id, value) in table {
+            requested.insert(id.clone(), bytes(value)?);
+        }
+    } else {
+        let devices: Vec<_> = pools
+            .iter()
+            .copied()
+            .filter(|p| matches!(p.kind, Kind::Device))
+            .collect();
+        let targets = if devices.is_empty() { pools } else { &devices };
+        let [main] = targets else {
+            return Err("Specify one budget per memory pool.".into());
+        };
+        requested.insert(main.id.to_owned(), bytes(setting)?);
+    }
+    choose_budgets(pools, Some(&requested))
 }
 
 /// Omitted pools receive their automatic allocation. An explicit empty assignment
@@ -70,13 +105,20 @@ pub fn choose_budgets(pools: &[Capacity<'_>], wanted: Option<&Budgets>) -> Resul
             "There is no memory pool {id:?}. This machine has: {names}."
         ));
     }
+    let beside_gpu = pools.iter().any(|p| matches!(p.kind, Kind::Device));
     let mut result = Budgets::new();
     for pool in pools {
         let (min, max) = pool.allowed();
+        if max < min {
+            return Err(format!(
+                "Pool {} cannot support a 1,024 MiB minimum budget.",
+                pool.id
+            ));
+        }
         let value = wanted
             .and_then(|w| w.get(pool.id))
             .copied()
-            .unwrap_or_else(|| pool.automatic());
+            .unwrap_or_else(|| pool.automatic_for(beside_gpu));
         if value == 0 || !(min..=max).contains(&value) {
             return Err(format!(
                 "The budget for {} must be between {} and {} MiB.",
@@ -169,6 +211,9 @@ pub fn check_load_peak(model: &Model, budget: u64) -> Result<(), String> {
     if weights == 0 {
         return Err(format!("The files of '{}' are missing.", model.alias));
     }
+    check_weights(model, weights, budget)
+}
+pub fn check_weights(model: &Model, weights: u64, budget: u64) -> Result<(), String> {
     let needed = u128::from(weights) + u128::from(safety_margin(budget));
     if needed > u128::from(budget) {
         return Err(format!(
@@ -220,40 +265,35 @@ mod tests {
     #[test]
     fn automatic_allocations() {
         assert_eq!(unified(true, None), Ok(12288 * MIB));
-        assert_eq!(HOST.automatic(), 8192 * MIB);
+        assert_eq!(HOST.automatic(), 16384 * MIB);
         assert_eq!(GPU.automatic(), 8600 * MIB);
-        assert_eq!(
+        for low in [
             Capacity {
                 total: 1600 * MIB,
                 ..RAM
-            }
-            .automatic(),
-            1024 * MIB
-        );
-        assert_eq!(
+            },
             Capacity {
                 total: 1000 * MIB,
                 ..RAM
-            }
-            .automatic(),
-            750 * MIB
-        );
-        assert_eq!(
+            },
             Capacity {
                 used_by_others: u64::MAX,
                 ..GPU
-            }
-            .automatic(),
-            1024 * MIB
-        );
+            },
+        ] {
+            assert!(choose_budgets(&[low], None).is_err());
+        }
         assert_eq!(
             Capacity {
                 total: u64::MAX,
                 ..RAM
             }
             .automatic(),
-            u64::MAX / 2
+            u64::MAX / 2 / MIB * MIB
         );
+        let budget = from_setting(&[HOST, GPU], &serde_json::json!(2048)).unwrap();
+        assert_eq!(budget["gpu:0"], 2048 * MIB);
+        assert_eq!(budget["host"], 8192 * MIB);
     }
     #[test]
     fn explicit_assignments() {

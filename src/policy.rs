@@ -53,6 +53,10 @@ impl Group {
 #[serde(default)]
 pub struct Config {
     pub max_active: usize,
+    pub max_padding_percent: u64,
+    pub comfort_percent: u64,
+    pub protect_after_bypasses: u64,
+    pub timeout_ms: [u64; 3],
     pub max_groups: usize,
     pub budget: u64,
     pub baseline: u64,
@@ -74,6 +78,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             max_active: 8,
+            max_padding_percent: 25,
+            comfort_percent: 85,
+            protect_after_bypasses: 8,
+            timeout_ms: [30000, 120000, 1800000],
             max_groups: 3,
             budget: 8192 * MIB,
             baseline: 1792 * MIB,
@@ -483,7 +491,7 @@ fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Result<
             let group = &trial[index];
             let charge = cfg.layout().price(group.rows.iter().map(Row::positions));
             let padding = Ratio(charge.wasted, charge.positions.max(1));
-            if padding > Ratio(1, 4) {
+            if padding > Ratio(cfg.max_padding_percent, 100) {
                 if !priced {
                     refusal = Reason::WaitPadding;
                 }
@@ -511,7 +519,7 @@ fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Result<
                 refusal = Reason::WaitInteractiveReserve;
                 return None;
             }
-            let comfortable = !new && score[0] <= Ratio(85, 100);
+            let comfortable = !new && score[0] <= Ratio(cfg.comfort_percent, 100);
             let key = if comfortable {
                 (false, vec![padding], group.id)
             } else {
@@ -568,9 +576,9 @@ pub fn decide(
     ordered.sort_by_key(Row::age);
     ordered.retain(|row| {
         let ttl = match row.class {
-            I => 30000,
-            N => 120000,
-            B => 1800000,
+            I => cfg.timeout_ms[0],
+            N => cfg.timeout_ms[1],
+            B => cfg.timeout_ms[2],
         };
         let expired = now_ms.saturating_sub(row.arrival_ms) >= ttl;
         plan.reasons.insert(
@@ -627,7 +635,7 @@ pub fn decide(
         let protected = queue
             .iter()
             .enumerate()
-            .filter(|(_, (r, exclusive, _))| !exclusive && r.bypasses >= 8)
+            .filter(|(_, (r, exclusive, _))| !exclusive && r.bypasses >= cfg.protect_after_bypasses)
             .min_by_key(|(_, (r, _, _))| r.age())
             .map(|(i, _)| i);
         let Some(mut idx) = protected

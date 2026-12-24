@@ -1,13 +1,18 @@
 pub mod platform;
 pub mod protocol;
 include!(concat!(env!("OUT_DIR"), "/registry.rs"));
+pub mod app;
 pub mod bench;
 pub mod budgets;
 pub mod calibration;
+pub mod catalog;
+pub mod chat;
 pub mod engine;
 pub mod gateway;
 pub mod memory;
 pub mod mlx;
+pub mod operator;
 pub mod policy;
+pub mod security;
 pub mod supervisor;
 pub mod worker;
