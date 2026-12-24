@@ -1,0 +1,711 @@
+//! Pure scheduling for a single model and cache layout per worker.
+use crate::memory::{Calibration, Kind, Layout, MIB, Pool, Shape};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Class {
+    Interactive,
+    Normal,
+    Background,
+}
+use Class::{Background as B, Interactive as I, Normal as N};
+const CYCLE: [Class; 7] = [I, N, I, B, I, N, I];
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pressure {
+    #[default]
+    Normal,
+    Constrained,
+    Critical,
+    Unknown,
+    Trial,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Row {
+    pub id: u64,
+    pub class: Class,
+    pub prompt: u64,
+    pub reply: u64,
+    pub arrival_ms: u64,
+    pub bypasses: u64,
+}
+impl Row {
+    fn age(&self) -> (u64, u64) {
+        (self.arrival_ms, self.id)
+    }
+    pub fn positions(&self) -> u64 {
+        self.prompt.saturating_add(self.reply)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: u64,
+    pub rows: Vec<Row>,
+    pub last_step: u64,
+}
+impl Group {
+    fn class(&self) -> Class {
+        self.rows[0].class
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub max_active: usize,
+    pub max_groups: usize,
+    pub budget: u64,
+    pub baseline: u64,
+    pub temporary: u64,
+    pub bytes_per_token: u64,
+    pub max_waiting: usize,
+    pub max_per_client: usize,
+    pub max_waiting_tokens: u64,
+    pub chunk: u64,
+    pub constrained_chunk: u64,
+    pub block: u64,
+    pub cells: Option<u64>,
+    pub reserve_tokens: u64,
+    pub calibration: Option<Calibration>,
+    /// Additional dense pools with their per-position byte costs.
+    pub extra_pools: Vec<(Pool, u64)>,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            max_active: 8,
+            max_groups: 3,
+            budget: 8192 * MIB,
+            baseline: 1792 * MIB,
+            temporary: 384 * MIB,
+            bytes_per_token: 28672,
+            max_waiting: 32,
+            max_per_client: 8,
+            max_waiting_tokens: 131072,
+            chunk: 256,
+            constrained_chunk: 64,
+            block: 256,
+            cells: None,
+            reserve_tokens: 2560,
+            calibration: None,
+            extra_pools: vec![],
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub admit: Vec<(u64, u64)>,
+    pub next: Option<u64>,
+    pub victim: Option<u64>,
+    pub cursor: usize,
+    pub exclusive: Vec<u64>,
+    pub bypasses: Vec<(u64, u64)>,
+    pub expires: Vec<u64>,
+    pub rejected: Vec<u64>,
+    pub chunk: u64,
+    pub minimum_budget: Vec<(u64, u64)>,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Recovery {
+    level: Pressure,
+    since: u64,
+    healthy: u8,
+    last: Option<u64>,
+}
+impl Recovery {
+    pub fn update(
+        &mut self,
+        now: u64,
+        available: Option<u8>,
+        stale: bool,
+        within: bool,
+        native: Pressure,
+        trial_admitted: bool,
+    ) -> Pressure {
+        use Pressure::*;
+        let raw = match available {
+            _ if native == Critical => Critical,
+            None => Unknown,
+            _ if stale => Constrained,
+            Some(a) if a < 8 => Critical,
+            Some(a) if a < 15 || !within || native != Normal => Constrained,
+            _ => Normal,
+        };
+        if raw != Normal {
+            *self = Self {
+                level: raw,
+                since: now,
+                ..Default::default()
+            };
+        } else if self.level == Trial {
+            if trial_admitted {
+                self.level = Normal
+            }
+        } else if self.level != Normal {
+            if matches!(self.level, Critical | Unknown) {
+                self.since = now;
+            }
+            self.level = Constrained;
+            if available.unwrap_or_default() < 20 {
+                self.healthy = 0;
+                self.last = None
+            } else if self.last.is_none_or(|t| now.saturating_sub(t) >= 250) {
+                self.healthy += 1;
+                self.last = Some(now)
+            }
+            if self.healthy >= 5 || now.saturating_sub(self.since) >= 60000 {
+                self.level = Trial
+            }
+        }
+        self.level
+    }
+}
+impl Config {
+    pub fn layout(&self) -> Layout {
+        Layout {
+            block: self.block,
+            cells: self.cells.is_some(),
+        }
+    }
+    fn cost(&self, g: &Group) -> u64 {
+        self.layout()
+            .price(g.rows.iter().map(Row::positions))
+            .positions
+    }
+    fn temporary_for(&self, rows: usize, positions: u64, chunk: u64) -> Option<u64> {
+        let Some(table) = &self.calibration else {
+            return Some(self.temporary);
+        };
+        let mut temp = 0;
+        for kind in [
+            Kind::Prefill,
+            Kind::Decode,
+            Kind::Join,
+            Kind::Remove,
+            Kind::Transition,
+        ] {
+            let removing = kind == Kind::Remove;
+            let rows = rows - usize::from(removing);
+            let positions = if rows == 0 { 0 } else { positions };
+            temp = temp.max(table.transient(Shape {
+                kind,
+                rows,
+                positions,
+                chunk,
+            })?)
+        }
+        Some(temp)
+    }
+    fn lifetime(&self, groups: &[Group], chunk: u64) -> Option<u64> {
+        groups.iter().try_fold(0, |t, g| {
+            Some(t.max(self.temporary_for(
+                g.rows.len(),
+                g.rows.iter().map(Row::positions).max()?,
+                chunk,
+            )?))
+        })
+    }
+    fn dense(&self, positions: u64) -> u64 {
+        if self.cells.is_some() {
+            0
+        } else {
+            positions.saturating_mul(self.bytes_per_token)
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct View<'a> {
+    cfg: &'a Config,
+    pool: Pool,
+    chunk: u64,
+    idle: bool,
+}
+impl<'a> View<'a> {
+    fn new(cfg: &'a Config, used: u64, live: u64) -> Self {
+        Self {
+            cfg,
+            pool: Pool {
+                used,
+                live,
+                budget: cfg.budget,
+                baseline: cfg.baseline,
+            },
+            chunk: cfg.chunk,
+            idle: false,
+        }
+    }
+    fn idle(self) -> Self {
+        Self {
+            idle: true,
+            ..Self::new(self.cfg, self.pool.baseline, 0)
+        }
+    }
+    // Fractions are compared with cross products, so ties are stable across platforms.
+    fn score(self, k: u64, t: u64) -> Option<Vec<Ratio>> {
+        let mut parts = Vec::new();
+        let mut check = |amount: u64, budget: u64| {
+            if amount > budget {
+                return None;
+            }
+            parts.push(Ratio(amount, budget.max(1)));
+            Some(())
+        };
+        check(self.pool.peak(self.cfg.dense(k), t), self.pool.budget)?;
+        if let Some(limit) = self.cfg.cells {
+            check(k, limit)?;
+        }
+        for &(mut pool, bpt) in &self.cfg.extra_pools {
+            if self.idle {
+                pool.used = pool.baseline;
+                pool.live = 0
+            }
+            check(pool.peak(k.saturating_mul(bpt), 0), pool.budget)?;
+        }
+        parts.sort_unstable_by(|a, b| b.cmp(a));
+        Some(parts)
+    }
+    fn score_groups(self, groups: &[Group], reserve: bool) -> Option<Vec<Ratio>> {
+        let cfg = self.cfg;
+        let mut temp = cfg.lifetime(groups, self.chunk)?;
+        let (mut interactive, mut other) = (0u64, 0u64);
+        for g in groups {
+            let bucket = if g.class() == I {
+                &mut interactive
+            } else {
+                &mut other
+            };
+            *bucket = bucket.checked_add(cfg.cost(g))?;
+        }
+        if reserve && cfg.reserve_tokens > 0 {
+            interactive = interactive.max(cfg.layout().price([cfg.reserve_tokens]).positions);
+            temp = temp.max(cfg.temporary_for(1, cfg.reserve_tokens, self.chunk)?);
+        }
+        self.score(interactive.checked_add(other)?, temp)
+    }
+}
+#[derive(Debug, Clone, Copy, Eq)]
+struct Ratio(u64, u64);
+impl PartialEq for Ratio {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o).is_eq()
+    }
+}
+impl PartialOrd for Ratio {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Ratio {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        (self.0 as u128 * o.1 as u128).cmp(&(o.0 as u128 * self.1 as u128))
+    }
+}
+
+pub fn fits(cfg: &Config, groups: &[Group], used: u64, live: u64) -> bool {
+    View::new(cfg, used, live)
+        .score_groups(groups, false)
+        .is_some()
+}
+fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Option<Group> {
+    let cfg = view.cfg;
+    let reserved_rows = if cfg.max_active >= 2 {
+        cfg.max_active.div_ceil(8)
+    } else {
+        0
+    };
+    let reserved_groups = usize::from(cfg.max_groups >= 2);
+    let rows: usize = groups.iter().map(|g| g.rows.len()).sum();
+    let others = groups.iter().filter(|g| g.class() != I);
+    let noninteractive = row.class != I;
+    if rows >= cfg.max_active
+        || (noninteractive
+            && others.clone().map(|g| g.rows.len()).sum::<usize>()
+                >= cfg.max_active - reserved_rows)
+    {
+        return None;
+    }
+    let new_id = groups
+        .iter()
+        .map(|g| g.id)
+        .max()
+        .unwrap_or_default()
+        .checked_add(1)?;
+    (0..=groups.len())
+        .filter_map(|index| {
+            let new = index == groups.len();
+            let mut trial = groups.to_vec();
+            if new {
+                if groups.len() >= cfg.max_groups
+                    || (noninteractive
+                        && others.clone().count() >= cfg.max_groups - reserved_groups)
+                    || (row.class == B
+                        && groups.iter().filter(|g| g.class() == B).count()
+                            >= cfg.max_groups.saturating_sub(2).max(1))
+                {
+                    return None;
+                }
+                trial.push(Group {
+                    id: new_id,
+                    last_step: 0,
+                    rows: vec![],
+                });
+            } else if groups[index].class() != row.class {
+                return None;
+            }
+            trial[index].rows.push(row.clone());
+            let group = &trial[index];
+            let charge = cfg.layout().price(group.rows.iter().map(Row::positions));
+            let padding = Ratio(charge.wasted, charge.positions.max(1));
+            if padding > Ratio(1, 4) {
+                return None;
+            }
+            if confined {
+                let interactive = trial.iter().filter(|g| g.class() == I);
+                if interactive.clone().count() > reserved_groups
+                    || interactive.clone().map(|g| g.rows.len()).sum::<usize>() > reserved_rows
+                    || interactive
+                        .clone()
+                        .try_fold(0u64, |s, g| s.checked_add(cfg.cost(g)))?
+                        > cfg.layout().price([cfg.reserve_tokens]).positions
+                {
+                    return None;
+                }
+            }
+            let score = view.score_groups(&trial, false)?;
+            if noninteractive && !groups.is_empty() {
+                view.score_groups(&trial, true)?;
+            }
+            let comfortable = !new && score[0] <= Ratio(85, 100);
+            let key = if comfortable {
+                (false, vec![padding], group.id)
+            } else {
+                (true, score, group.id)
+            };
+            Some((key, group.clone()))
+        })
+        .min_by_key(|(key, _)| key.clone())
+        .map(|(_, group)| group)
+}
+
+fn victim(cfg: &Config, groups: &[Group]) -> Option<u64> {
+    groups
+        .iter()
+        .flat_map(|g| {
+            g.rows.iter().map(move |row| {
+                let remaining = cfg
+                    .layout()
+                    .price(g.rows.iter().filter(|r| r.id != row.id).map(Row::positions))
+                    .positions;
+                (row.class, cfg.cost(g) - remaining, row.age())
+            })
+        })
+        .max()
+        .map(|(_, _, (_, id))| id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decide(
+    cfg: &Config,
+    groups: &[Group],
+    waiting: &[Row],
+    cursor: usize,
+    pressure: Pressure,
+    used: u64,
+    live: u64,
+    now_ms: u64,
+) -> Decision {
+    let cursor = cursor % CYCLE.len();
+    let small = cfg.chunk.min(cfg.constrained_chunk);
+    let mut view = View::new(cfg, used, live);
+    if pressure == Pressure::Constrained {
+        view.chunk = small
+    }
+    let mut plan = Decision {
+        cursor,
+        chunk: view.chunk,
+        ..Default::default()
+    };
+    let mut groups = groups.to_vec();
+    groups.retain(|g| !g.rows.is_empty());
+    let mut ordered = waiting.to_vec();
+    ordered.sort_by_key(Row::age);
+    ordered.retain(|row| {
+        let ttl = match row.class {
+            I => 30000,
+            N => 120000,
+            B => 1800000,
+        };
+        let expired = now_ms.saturating_sub(row.arrival_ms) >= ttl;
+        if expired {
+            plan.expires.push(row.id)
+        }
+        !expired
+    });
+    if pressure == Pressure::Critical {
+        plan.victim = victim(cfg, &groups);
+        return plan;
+    }
+    if pressure == Pressure::Unknown {
+        return plan;
+    }
+    let mut queue = Vec::new();
+    for row in ordered {
+        let alone = [Group {
+            id: 1,
+            rows: vec![row.clone()],
+            last_step: 0,
+        }];
+        if view.idle().score_groups(&alone, false).is_none() {
+            plan.rejected.push(row.id);
+            if let Some(t) = cfg.lifetime(&alone, cfg.chunk) {
+                plan.minimum_budget
+                    .push((row.id, view.pool.minimum(cfg.dense(cfg.cost(&alone[0])), t)));
+            }
+            continue;
+        }
+        let exclusive = row.class != I && view.idle().score_groups(&alone, true).is_none();
+        queue.push((row, exclusive, false));
+    }
+    let rank = |class| {
+        (0..CYCLE.len())
+            .find(|i| CYCLE[(cursor + i) % CYCLE.len()] == class)
+            .unwrap()
+    };
+    queue.sort_by_key(|(r, _, _)| (rank(r.class), r.age()));
+    while pressure != Pressure::Constrained
+        && (pressure != Pressure::Trial || plan.admit.is_empty())
+    {
+        let protected = queue
+            .iter()
+            .enumerate()
+            .filter(|(_, (r, exclusive, _))| !exclusive && r.bypasses >= 8)
+            .min_by_key(|(_, (r, _, _))| r.age())
+            .map(|(i, _)| i);
+        let Some(mut idx) = protected
+            .filter(|&i| !queue[i].2)
+            .or_else(|| queue.iter().position(|q| !q.2))
+        else {
+            break;
+        };
+        if groups.is_empty()
+            && queue[idx].1
+            && let Some(i) = queue.iter().position(|q| q.0.class == I && !q.2)
+        {
+            idx = i
+        }
+        queue[idx].2 = true;
+        let row = &queue[idx].0;
+        if queue[idx].1 && !groups.is_empty() {
+            plan.exclusive.push(row.id);
+            continue;
+        }
+        let confined = protected.is_some_and(|i| queue[i].0.age() < row.age());
+        if confined && (row.class != I || queue[protected.unwrap()].0.class == I) {
+            continue;
+        }
+        let Some(group) = place(view, &groups, row, confined) else {
+            continue;
+        };
+        plan.admit.push((row.id, group.id));
+        groups.retain(|g| g.id != group.id);
+        groups.push(group);
+        let age = queue.remove(idx).0.age();
+        for (older, _, _) in &mut queue {
+            if older.age() < age {
+                older.bypasses = older.bypasses.saturating_add(1)
+            }
+        }
+    }
+    plan.bypasses = queue
+        .iter()
+        .filter(|q| q.0.bypasses != 0)
+        .map(|q| (q.0.id, q.0.bypasses))
+        .collect();
+    if view.score_groups(&groups, false).is_none() {
+        view.chunk = small;
+        if view.score_groups(&groups, false).is_none() {
+            return plan;
+        }
+        plan.chunk = small;
+    }
+    for offset in 0..CYCLE.len() {
+        let turn = (cursor + offset) % CYCLE.len();
+        if let Some(g) = groups
+            .iter()
+            .filter(|g| g.class() == CYCLE[turn])
+            .min_by_key(|g| (g.last_step, g.id))
+        {
+            plan.next = Some(g.id);
+            plan.cursor = (turn + 1) % CYCLE.len();
+            break;
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn row(id: u64, class: Class, prompt: u64) -> Row {
+        Row {
+            id,
+            class,
+            prompt,
+            reply: 0,
+            arrival_ms: 0,
+            bypasses: 0,
+        }
+    }
+    fn group(row: Row) -> Group {
+        Group {
+            id: row.id,
+            rows: vec![row],
+            last_step: 0,
+        }
+    }
+    fn run(cfg: &Config, groups: &[Group], waiting: &[Row]) -> Decision {
+        decide(cfg, groups, waiting, 0, Pressure::Normal, 0, 0, 0)
+    }
+    #[test]
+    fn fcfs_ties_and_padding_boundary() {
+        let cfg = Config::default();
+        let d = run(&cfg, &[], &[row(2, N, 256), row(1, N, 512)]);
+        assert_eq!(d.admit, [(1, 1), (2, 1)]);
+        assert_eq!(
+            run(&cfg, &[group(row(1, N, 768))], &[row(2, N, 256)]).admit,
+            [(2, 2)]
+        );
+    }
+    #[test]
+    fn tight_memory_changes_placement() {
+        let groups = [group(row(1, I, 768))];
+        let waiting = [row(2, I, 512)];
+        let mut cfg = Config::default();
+        assert_eq!(run(&cfg, &groups, &waiting).admit, [(2, 1)]);
+        cfg.budget = 2700 * MIB;
+        assert_eq!(run(&cfg, &groups, &waiting).admit, [(2, 2)]);
+    }
+    #[test]
+    fn protect_after_eight_and_keep_interactive_reserve() {
+        let mut old = row(1, B, 4096);
+        old.bypasses = 8;
+        let groups = [group(row(5, B, 256))];
+        let plan = run(
+            &Config::default(),
+            &groups,
+            &[old, row(2, N, 256), row(3, I, 256)],
+        );
+        assert_eq!(plan.admit, [(3, 6)]);
+    }
+    #[test]
+    fn exclusive_only_when_idle() {
+        let cfg = Config {
+            budget: 2700 * MIB,
+            ..Config::default()
+        };
+        let job = [row(1, B, 4096)];
+        assert_eq!(run(&cfg, &[], &job).admit, [(1, 1)]);
+        assert_eq!(run(&cfg, &[group(row(2, I, 512))], &job).exclusive, [1]);
+    }
+    #[test]
+    fn weighted_cycle_and_rotation() {
+        let cfg = Config::default();
+        let mut groups = [
+            group(row(1, I, 512)),
+            group(row(2, B, 512)),
+            group(row(3, I, 512)),
+        ];
+        let mut cursor = 0;
+        for (step, expected) in [1, 3, 2, 1, 3].into_iter().enumerate() {
+            let d = decide(&cfg, &groups, &[], cursor, Pressure::Normal, 0, 0, 0);
+            assert_eq!(d.next, Some(expected));
+            groups[expected as usize - 1].last_step = step as u64 + 1;
+            cursor = d.cursor;
+        }
+    }
+    #[test]
+    fn critical_unknown_constrained_and_trial() {
+        let cfg = Config::default();
+        let groups = [
+            group(row(1, B, 512)),
+            group(row(2, B, 768)),
+            group(row(3, I, 8192)),
+        ];
+        let plan = |p| decide(&cfg, &groups, &[], 0, p, 0, 0, 0);
+        assert_eq!(plan(Pressure::Critical).victim, Some(2));
+        assert_eq!(plan(Pressure::Unknown).next, None);
+        assert_eq!(plan(Pressure::Constrained).chunk, 64);
+        let mut state = Recovery::default();
+        let mut sample =
+            |ms, pct| state.update(ms, Some(pct), false, true, Pressure::Normal, false);
+        assert_eq!(sample(0, 10), Pressure::Constrained);
+        for t in 1..=4 {
+            assert_eq!(sample(t * 250, 20), Pressure::Constrained)
+        }
+        assert_eq!(sample(1250, 20), Pressure::Trial);
+        assert_eq!(sample(1300, 12), Pressure::Constrained);
+        assert_eq!(sample(61300, 16), Pressure::Trial);
+    }
+    #[test]
+    fn reject_if_any_pool_too_small() {
+        let pool = Pool {
+            budget: 512 * MIB,
+            baseline: 100 * MIB,
+            used: 0,
+            live: 0,
+        };
+        let cfg = Config {
+            extra_pools: vec![(pool, MIB)],
+            ..Config::default()
+        };
+        assert_eq!(run(&cfg, &[], &[row(1, I, 512)]).rejected, [1]);
+        let cfg = Config {
+            cells: Some(511),
+            ..Config::default()
+        };
+        assert_eq!(run(&cfg, &[], &[row(1, I, 512)]).rejected, [1]);
+    }
+    #[test]
+    fn randomized_replay_budget_and_reserves() {
+        let mut seed = 1234u64;
+        for _ in 0..200 {
+            let mut next = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                seed >> 32
+            };
+            let cfg = Config {
+                budget: (2600 + next() % 1200) * MIB,
+                ..Config::default()
+            };
+            let jobs: Vec<_> = (0..15)
+                .map(|id| row(id, [I, N, B][next() as usize % 3], next() % 12000 + 1))
+                .collect();
+            let d = run(&cfg, &[], &jobs);
+            assert_eq!(d, run(&cfg, &[], &jobs));
+            let mut groups = Vec::new();
+            for (id, g) in d.admit {
+                let r = jobs[id as usize].clone();
+                if g as usize > groups.len() {
+                    groups.push(Group {
+                        id: g,
+                        rows: Vec::new(),
+                        last_step: 0,
+                    })
+                }
+                groups[g as usize - 1].rows.push(r);
+                assert!(fits(&cfg, &groups, 0, 0));
+                assert!(groups.len() <= 3);
+                assert!(groups.iter().filter(|g| g.class() != I).count() <= 2);
+                assert!(
+                    groups
+                        .iter()
+                        .flat_map(|g| &g.rows)
+                        .filter(|r| r.class != I)
+                        .count()
+                        <= 7
+                );
+            }
+        }
+    }
+}

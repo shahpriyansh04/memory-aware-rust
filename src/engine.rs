@@ -1,0 +1,598 @@
+//! Token-level engine. Only the owner of Engine may touch its backend.
+use crate::policy::{self, Class, Config, Group, Pressure, Row};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Debug)]
+pub struct Advance {
+    pub id: u64,
+    pub consumed: u64,
+    pub tokens: Vec<u32>,
+    pub finish: Option<String>,
+}
+pub trait Backend {
+    fn insert(&mut self, group: u64, id: u64, prompt: &[u32], reply: u64) -> Result<(), String>;
+    fn step(&mut self, group: u64, chunk: u64) -> Result<Vec<Advance>, String>;
+    fn remove(&mut self, group: u64, id: u64) -> Result<(), String>;
+    fn memory(&self) -> (u64, u64) {
+        (0, 0)
+    }
+}
+
+#[derive(Default)]
+pub struct Fake {
+    rows: BTreeMap<(u64, u64), (u64, u64, u64)>,
+    pub fail_next: bool,
+    pub spike: u64,
+    pub script: Vec<u32>,
+}
+impl Backend for Fake {
+    fn memory(&self) -> (u64, u64) {
+        (self.spike, 0)
+    }
+    fn insert(&mut self, g: u64, id: u64, p: &[u32], reply: u64) -> Result<(), String> {
+        if self.rows.contains_key(&(g, id)) {
+            return Err("duplicate".into());
+        }
+        self.rows.insert((g, id), (p.len() as u64, reply, 0));
+        Ok(())
+    }
+    fn remove(&mut self, g: u64, id: u64) -> Result<(), String> {
+        self.rows.remove(&(g, id)).ok_or("missing row")?;
+        Ok(())
+    }
+    fn step(&mut self, g: u64, mut chunk: u64) -> Result<Vec<Advance>, String> {
+        if std::mem::take(&mut self.fail_next) {
+            return Err("injected failure".into());
+        }
+        let mut out = vec![];
+        for (&(_, id), (pending, left, pos)) in self.rows.range_mut((g, 0)..=(g, u64::MAX)) {
+            let mut a = Advance {
+                id,
+                consumed: 0,
+                tokens: vec![],
+                finish: None,
+            };
+            if *pending > 0 {
+                if chunk == 0 {
+                    continue;
+                }
+                a.consumed = chunk.min(*pending);
+                *pending -= a.consumed;
+                chunk -= a.consumed;
+            } else if *left > 0 {
+                a.tokens.push(
+                    self.script
+                        .get(*pos as usize)
+                        .copied()
+                        .unwrap_or((*pos % 256) as u32),
+                );
+                *left -= 1;
+                *pos += 1;
+                if *left == 0 {
+                    a.finish = Some("length".into())
+                }
+            }
+            out.push(a);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct Event {
+    pub id: u64,
+    pub kind: String,
+    pub tokens: Vec<u32>,
+}
+/// Hold potential stop prefixes across incremental UTF-8 decoder callbacks.
+#[derive(Default)]
+pub struct StopFilter {
+    stops: Vec<String>,
+    pending: String,
+    stopped: bool,
+}
+impl StopFilter {
+    pub fn new(mut stops: Vec<String>) -> Self {
+        stops.retain(|s| !s.is_empty());
+        Self {
+            stops,
+            ..Self::default()
+        }
+    }
+    pub fn push(&mut self, text: &str) -> (String, bool) {
+        if self.stopped {
+            return (String::new(), true);
+        }
+        self.pending.push_str(text);
+        if let Some(i) = self.stops.iter().filter_map(|s| self.pending.find(s)).min() {
+            self.pending.truncate(i);
+            self.stopped = true;
+            return (self.flush(), true);
+        }
+        let start = self
+            .pending
+            .char_indices()
+            .find(|(i, _)| {
+                self.stops
+                    .iter()
+                    .any(|s| s.starts_with(&self.pending[*i..]))
+            })
+            .map_or(self.pending.len(), |(i, _)| i);
+        (self.pending.drain(..start).collect(), false)
+    }
+    pub fn flush(&mut self) -> String {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+struct Job {
+    client: String,
+    prompt: Vec<u32>,
+    group: Option<u64>,
+    remaining: u64,
+    left: u64,
+}
+
+pub struct Engine<B> {
+    backend: B,
+    pub pressure: Pressure,
+    pub context: u64,
+    pub fifo: bool,
+    cfg: Config,
+    waiting: Vec<Row>,
+    groups: Vec<Group>,
+    cursor: usize,
+    turn: u64,
+    jobs: HashMap<u64, Job>,
+    notifications: Vec<Event>,
+    paused: std::collections::HashSet<u64>,
+    ledger: crate::memory::Ledger,
+    reservations: HashMap<u64, crate::memory::Reservation>,
+    closed: bool,
+}
+impl<B: Backend> Engine<B> {
+    pub fn new(backend: B, cfg: Config) -> Self {
+        Self {
+            backend,
+            cfg,
+            pressure: Pressure::Normal,
+            context: 32768,
+            fifo: false,
+            waiting: vec![],
+            groups: vec![],
+            cursor: 0,
+            turn: 0,
+            jobs: HashMap::new(),
+            notifications: vec![],
+            paused: Default::default(),
+            ledger: Default::default(),
+            reservations: Default::default(),
+            closed: false,
+        }
+    }
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+    pub fn budget(&self) -> u64 {
+        self.cfg.budget
+    }
+    pub fn preview_budget(&self, bytes: u64) -> bool {
+        let mut cfg = self.cfg.clone();
+        cfg.budget = bytes;
+        let (used, live) = self.memory();
+        policy::fits(&cfg, &self.groups, used, live)
+    }
+    pub fn apply_budget(&mut self, bytes: u64) -> bool {
+        if !self.preview_budget(bytes) {
+            return false;
+        }
+        self.cfg.budget = bytes;
+        true
+    }
+    pub fn stop(&mut self, id: u64) {
+        self.finish(id, "stop")
+    }
+    pub fn set_class(&mut self, id: u64, class: Class) -> bool {
+        if let Some(row) = self.waiting.iter_mut().find(|r| r.id == id) {
+            row.class = class;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn pause_group(&mut self, group: u64, paused: bool) -> bool {
+        if !self.groups.iter().any(|g| g.id == group) {
+            return false;
+        }
+        if paused {
+            self.paused.insert(group);
+        } else {
+            self.paused.remove(&group);
+        }
+        true
+    }
+    pub fn reserved_positions(&self) -> u64 {
+        self.ledger.reserved(crate::memory::Layout {
+            block: self.cfg.block,
+            cells: self.cfg.cells.is_some(),
+        })
+    }
+    pub fn is_idle(&self) -> bool {
+        self.jobs.is_empty()
+    }
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+    pub fn waiting(&self) -> &[Row] {
+        &self.waiting
+    }
+    pub fn memory(&self) -> (u64, u64) {
+        self.backend.memory()
+    }
+    fn emit(&mut self, id: u64, kind: &str) {
+        self.notifications.push(Event {
+            id,
+            kind: kind.into(),
+            tokens: vec![],
+        })
+    }
+    pub fn submit(
+        &mut self,
+        id: u64,
+        client: &str,
+        class: Class,
+        prompt: Vec<u32>,
+        reply: u64,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if self.jobs.contains_key(&id) {
+            return Err("duplicate".into());
+        }
+        let n = prompt.len() as u64;
+        let reason = if self.closed {
+            Some("failed_device")
+        } else if self.pressure == Pressure::Critical {
+            Some("reject_pressure")
+        } else if n == 0 || reply == 0 || n.saturating_add(reply) > self.context {
+            Some("reject_context")
+        } else if self.waiting.len() >= self.cfg.max_waiting
+            || self
+                .waiting
+                .iter()
+                .filter(|r| self.jobs[&r.id].client == client)
+                .count()
+                >= self.cfg.max_per_client
+            || self
+                .waiting
+                .iter()
+                .map(|r| r.prompt)
+                .sum::<u64>()
+                .saturating_add(n)
+                > self.cfg.max_waiting_tokens
+        {
+            Some("reject_queue_full")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.emit(id, reason);
+            return Err(reason.into());
+        }
+        self.jobs.insert(
+            id,
+            Job {
+                client: client.into(),
+                prompt,
+                group: None,
+                remaining: n,
+                left: reply,
+            },
+        );
+        self.waiting.push(Row {
+            id,
+            class,
+            prompt: n,
+            reply,
+            arrival_ms: now_ms,
+            bypasses: 0,
+        });
+        self.emit(id, "queued");
+        Ok(())
+    }
+    pub fn cancel(&mut self, id: u64) {
+        self.finish(id, "canceled_client")
+    }
+    fn finish(&mut self, id: u64, kind: &str) {
+        let Some(job) = self.jobs.remove(&id) else {
+            return;
+        };
+        if let Some(g) = job.group {
+            let reservation = self.reservations.remove(&id).expect("missing reservation");
+            self.ledger.begin_release(&reservation);
+            if self.backend.remove(g, id).is_err() {
+                self.emit(id, "failed_device");
+                self.fail();
+                return;
+            }
+            self.ledger.finish_release(&reservation);
+            self.groups.retain_mut(|group| {
+                group.rows.retain(|r| r.id != id);
+                !group.rows.is_empty()
+            });
+            if !self.groups.iter().any(|x| x.id == g) {
+                self.paused.remove(&g);
+            }
+        } else {
+            self.waiting.retain(|r| r.id != id)
+        }
+        self.emit(id, kind)
+    }
+    fn fail(&mut self) {
+        self.closed = true;
+        let mut ids: Vec<_> = self.jobs.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(g) = self.jobs[&id].group {
+                let reservation = self.reservations.remove(&id).expect("missing reservation");
+                self.ledger.begin_release(&reservation);
+                if self.backend.remove(g, id).is_ok() {
+                    self.ledger.finish_release(&reservation);
+                }
+            }
+            self.emit(id, "failed_device");
+        }
+        self.jobs.clear();
+        self.waiting.clear();
+        self.groups.clear()
+    }
+    fn admit(&mut self, id: u64, g: u64) {
+        let Some(i) = self.waiting.iter().position(|r| r.id == id) else {
+            return;
+        };
+        let row = self.waiting.remove(i);
+        let job = self.jobs.get_mut(&id).unwrap();
+        let reservation = self
+            .ledger
+            .reserve(g, id, row.positions())
+            .expect("duplicate reservation");
+        self.reservations.insert(id, reservation);
+        if self.backend.insert(g, id, &job.prompt, row.reply).is_err() {
+            self.fail();
+            return;
+        }
+        job.group = Some(g);
+        if let Some(group) = self.groups.iter_mut().find(|x| x.id == g) {
+            group.rows.push(row)
+        } else {
+            self.groups.push(Group {
+                id: g,
+                rows: vec![row],
+                last_step: 0,
+            })
+        }
+        self.emit(id, "admitted")
+    }
+    pub fn tick(&mut self, now_ms: u64) -> Vec<Event> {
+        if !self.is_idle() {
+            self.dispatch(now_ms)
+        }
+        std::mem::take(&mut self.notifications)
+    }
+    fn dispatch(&mut self, now: u64) {
+        let (used, live) = self.backend.memory();
+        let d = policy::decide(
+            &self.cfg,
+            &self.groups,
+            &self.waiting,
+            self.cursor,
+            self.pressure,
+            used,
+            live,
+            now,
+        );
+        for id in d.expires {
+            self.finish(id, "expired")
+        }
+        for id in d.rejected {
+            self.finish(id, "reject_budget")
+        }
+        if let Some(id) = d.victim {
+            self.finish(id, "canceled_pressure");
+            return;
+        }
+        if matches!(self.pressure, Pressure::Critical | Pressure::Unknown) {
+            return;
+        }
+        let next = if self.fifo {
+            self.fill_fifo();
+            self.groups.first().map(|g| g.id)
+        } else {
+            for (id, n) in d.bypasses {
+                if let Some(row) = self.waiting.iter_mut().find(|r| r.id == id) {
+                    row.bypasses = n
+                }
+            }
+            for (id, g) in d.admit {
+                if !self.paused.contains(&g) {
+                    self.admit(id, g)
+                }
+            }
+            self.cursor = d.cursor;
+            d.next
+        };
+        let Some(g) = next else { return };
+        let g = if self.paused.contains(&g) {
+            let Some(other) = self
+                .groups
+                .iter()
+                .filter(|x| !self.paused.contains(&x.id))
+                .min_by_key(|x| x.last_step)
+            else {
+                return;
+            };
+            other.id
+        } else {
+            g
+        };
+        let Some(group) = self.groups.iter_mut().find(|x| x.id == g) else {
+            return;
+        };
+        self.turn += 1;
+        group.last_step = self.turn;
+        let Ok(out) = self.backend.step(g, d.chunk.max(1)) else {
+            self.fail();
+            return;
+        };
+        for a in out {
+            let id = a.id;
+            let Some(job) = self.jobs.get_mut(&id) else {
+                self.fail();
+                return;
+            };
+            let n = a.tokens.len() as u64;
+            if job.group != Some(g) || job.remaining < a.consumed || job.left < n {
+                self.fail();
+                return;
+            }
+            job.remaining -= a.consumed;
+            job.left -= n;
+            let complete = job.left == 0;
+            if a.consumed > 0 {
+                self.emit(id, "chunk")
+            }
+            if n > 0 {
+                self.notifications.push(Event {
+                    id,
+                    kind: "delta".into(),
+                    tokens: a.tokens,
+                })
+            }
+            if let Some(kind) = a.finish {
+                self.finish(id, &kind)
+            } else if complete {
+                self.finish(id, "length")
+            }
+        }
+    }
+    fn fill_fifo(&mut self) {
+        if self.paused.contains(&1) {
+            return;
+        }
+        while let Some(row) = self.waiting.first() {
+            if !matches!(self.pressure, Pressure::Normal | Pressure::Trial)
+                || self.jobs.len() - self.waiting.len() >= self.cfg.max_active
+            {
+                break;
+            }
+            let mut groups = self.groups.clone();
+            if groups.is_empty() {
+                groups.push(Group {
+                    id: 1,
+                    last_step: 0,
+                    rows: vec![],
+                })
+            }
+            groups[0].rows.push(row.clone());
+            let (used, live) = self.backend.memory();
+            if !policy::fits(&self.cfg, &groups, used, live) {
+                break;
+            }
+            self.admit(row.id, 1);
+            if self.pressure == Pressure::Trial {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failure_terminates_every_job_once() {
+        let mut e = Engine::new(
+            Fake {
+                fail_next: true,
+                ..Default::default()
+            },
+            Config::default(),
+        );
+        for i in 1..4 {
+            e.submit(i, "client", Class::Normal, vec![0; 512], 32, 0)
+                .unwrap()
+        }
+        let events: Vec<_> = (0..4).flat_map(|now| e.tick(now)).collect();
+        assert_eq!(
+            events.iter().filter(|x| x.kind == "failed_device").count(),
+            3
+        );
+        assert!(e.is_idle());
+    }
+    #[test]
+    fn cancel_middle() {
+        let mut e = Engine::new(
+            Fake {
+                script: vec![9, 8],
+                ..Default::default()
+            },
+            Config::default(),
+        );
+        for i in 1..4 {
+            e.submit(i, "client", Class::Normal, vec![0; 512], 2, 0)
+                .unwrap()
+        }
+        e.tick(0);
+        e.cancel(2);
+        e.cancel(2);
+        let events: Vec<_> = (1..100).flat_map(|now| e.tick(now)).collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|x| x.kind == "canceled_client")
+                .count(),
+            1
+        );
+        for id in [1, 3] {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|x| x.id == id)
+                    .flat_map(|x| x.tokens.clone())
+                    .collect::<Vec<_>>(),
+                [9, 8]
+            )
+        }
+        assert!(e.is_idle())
+    }
+}
+
+#[cfg(test)]
+mod controls {
+    use super::*;
+    #[test]
+    fn pause_budget_and_release() {
+        let mut e = Engine::new(Fake::default(), Config::default());
+        e.submit(42, "client", Class::Normal, vec![1; 512], 32, 0)
+            .unwrap();
+        assert!(e.set_class(42, Class::Interactive));
+        e.tick(0);
+        let group = e.groups()[0].id;
+        assert!(e.pause_group(group, true));
+        assert!(e.tick(1).is_empty());
+        assert!(!e.apply_budget(1));
+        assert!(e.apply_budget(e.budget()));
+        assert!(e.reserved_positions() > 0);
+        assert!(e.pause_group(group, false));
+        assert!(!e.tick(2).is_empty());
+        e.stop(42);
+        assert_eq!(e.reserved_positions(), 0);
+    }
+    #[test]
+    fn stop_without_prefix_leak() {
+        let mut s = StopFilter::new(vec!["🐈end".into()]);
+        assert_eq!(s.push("hello🐈e"), ("hello".into(), false));
+        assert_eq!(s.push("nd!"), ("".into(), true));
+        assert_eq!(s.flush(), "");
+    }
+}
