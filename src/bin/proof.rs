@@ -28,10 +28,7 @@ fn replay(
     requests: &[Request],
 ) -> Result<(), String> {
     let upstream = target == "mlx_lm";
-    let cfg = Config {
-        bytes_per_token: 56 * 1024,
-        ..Config::default()
-    };
+    let mut cfg = Config::default();
     let mut device = if upstream {
         MlxBackend::control(path, cfg.budget)?
     } else {
@@ -61,7 +58,13 @@ fn replay(
     device.remove(0, 0)?;
     device.release_unused()?;
     device.reset_peak();
+    cfg.baseline = device.memory().0;
+    cfg.bytes_per_token = device.bytes_per_token();
+    cfg.block = device.block_tokens();
+    let context = device.context();
+    let geometry = json!({"baseline_bytes":cfg.baseline,"bytes_per_token":cfg.bytes_per_token,"block_tokens":cfg.block,"context":context});
     let mut engine = Engine::new(device, cfg);
+    engine.context = context;
     engine.fifo = target == "fifo";
     let mut times: Vec<Timing> = requests.iter().map(|_| Timing::default()).collect();
     let (mut pending, mut done) = (0, 0);
@@ -173,7 +176,7 @@ fn replay(
         complete.then(|| times.iter().map(|t| t.output.len()).sum::<usize>() as f64 / duration);
     println!(
         "{}",
-        json!({"trace":trace,"target":target,"run":run,"model":path.file_name().and_then(|x|x.to_str()),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"seed":951,"requests":requests,"results":times,"complete":complete,"elapsed_s":duration,"peak_bytes":engine.backend_mut().peak(),"interactive_p95_s":p95,"review_s":background.filter(|_|complete),"tokens_s":throughput})
+        json!({"geometry":geometry,"trace":trace,"target":target,"run":run,"model":path.file_name().and_then(|x|x.to_str()),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"seed":951,"requests":requests,"results":times,"complete":complete,"elapsed_s":duration,"peak_bytes":engine.backend_mut().peak(),"interactive_p95_s":p95,"review_s":background.filter(|_|complete),"tokens_s":throughput})
     );
     Ok(())
 }

@@ -102,101 +102,227 @@ pub fn footprint() -> Option<u64> {
     #[cfg(not(target_os = "linux"))]
     None
 }
-fn available(stats: &str) -> Option<u64> {
-    let page = stats
-        .split("page size of ")
-        .nth(1)?
-        .split_whitespace()
-        .next()?
-        .parse::<u64>()
-        .ok()?;
-    let count = |k: &str| {
-        stats
-            .lines()
-            .find_map(|l| l.strip_prefix(k))?
-            .trim()
-            .trim_end_matches('.')
-            .parse::<u64>()
-            .ok()
-    };
-    (count("Pages free:")?.checked_sub(count("Pages speculative:")?)?
-        + count("File-backed pages:")?
-        + count("Pages purgeable:")?)
-    .checked_mul(page)
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    thread,
+};
+
+#[cfg(any(target_os = "macos", test))]
+fn capacity(free: u64, speculative: u64, file: u64, purgeable: u64, page: u64) -> Option<u64> {
+    free.checked_sub(speculative)?
+        .checked_add(file)?
+        .checked_add(purgeable)?
+        .checked_mul(page)
 }
-pub struct Mac {
-    start: Instant,
-    last: Option<(u64, Level)>,
-    next: u64,
-}
-impl Default for Mac {
-    fn default() -> Self {
-        Self {
-            start: Instant::now(),
-            last: None,
-            next: 0,
+
+#[cfg(target_os = "macos")]
+mod sensors {
+    use super::*;
+    use std::{ffi::CStr, sync::OnceLock};
+    fn read<T: Default>(name: &CStr) -> Option<T> {
+        let mut out = T::default();
+        let mut size = std::mem::size_of::<T>();
+        // Only used for integer sysctls with exact-size output buffers.
+        let ok = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                std::ptr::from_mut(&mut out).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (ok == 0 && size == std::mem::size_of::<T>()).then_some(out)
+    }
+    pub fn total() -> Option<u64> {
+        read(c"hw.memsize")
+    }
+    pub fn pressure() -> Option<Level> {
+        match read::<i32>(c"kern.memorystatus_vm_pressure_level")? {
+            1 => Some(Level::Normal),
+            2 => Some(Level::Warning),
+            4 => Some(Level::Critical),
+            _ => None,
+        }
+    }
+    #[allow(deprecated)]
+    pub fn available() -> Option<u64> {
+        // Cache one process-wide host port. VM statistics revision 1 ends just
+        // before swapped_count and works on systems predating the newer counters.
+        static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
+        let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+        const COUNT: u32 = (std::mem::offset_of!(libc::vm_statistics64, swapped_count) / 4) as u32;
+        let mut count = COUNT;
+        // SAFETY: All fields are integer counters. The kernel receives the count
+        // in 32-bit words and writes at most one revision into the full structure.
+        unsafe {
+            let mut stats: libc::vm_statistics64 = std::mem::zeroed();
+            if libc::host_statistics64(
+                host,
+                libc::HOST_VM_INFO64,
+                std::ptr::from_mut(&mut stats).cast(),
+                &mut count,
+            ) != 0
+                || count < COUNT
+            {
+                return None;
+            }
+            let page = u64::try_from(libc::sysconf(libc::_SC_PAGESIZE)).ok()?;
+            capacity(
+                stats.free_count.into(),
+                stats.speculative_count.into(),
+                stats.external_page_count.into(),
+                stats.purgeable_count.into(),
+                page,
+            )
         }
     }
 }
-fn command(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(cmd).args(args).output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+#[cfg(not(target_os = "macos"))]
+mod sensors {
+    pub fn total() -> Option<u64> {
+        None
+    }
+    pub fn available() -> Option<u64> {
+        None
+    }
+}
+
+type Signal = Option<(u64, Level)>;
+/// One latest-value slot. A stalled device loop never builds a queue of old signals.
+struct Helper {
+    last: Arc<Mutex<Signal>>,
+    stop: mpsc::Sender<()>,
+    thread: thread::JoinHandle<()>,
+}
+impl Helper {
+    #[cfg(any(target_os = "macos", test))]
+    fn spawn(
+        start: Instant,
+        interval: std::time::Duration,
+        mut read: impl FnMut() -> Option<Level> + Send + 'static,
+    ) -> io::Result<Self> {
+        let last = Arc::new(Mutex::new(
+            read().map(|level| (start.elapsed().as_millis() as u64, level)),
+        ));
+        let out = last.clone();
+        let (stop, rx) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("pressure-heartbeat".into())
+            .spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
+                    let signal = read().map(|level| (start.elapsed().as_millis() as u64, level));
+                    *out.lock().unwrap() = signal;
+                }
+            })?;
+        Ok(Self { last, stop, thread })
+    }
+    fn latest(&self) -> Signal {
+        if self.thread.is_finished() {
+            return None;
+        }
+        *self.last.lock().ok()?
+    }
+    fn shutdown(self) {
+        let _ = self.stop.send(());
+        let _ = self.thread.join();
+    }
+}
+
+pub struct Mac {
+    start: Instant,
+    helper: Option<Helper>,
+}
+impl Default for Mac {
+    fn default() -> Self {
+        let start = Instant::now();
+        #[cfg(target_os = "macos")]
+        let helper = Helper::spawn(
+            start,
+            std::time::Duration::from_millis(500),
+            sensors::pressure,
+        )
+        .ok();
+        #[cfg(not(target_os = "macos"))]
+        let helper = None;
+        Self { start, helper }
+    }
+}
+impl Mac {
+    pub fn stop_helper(&mut self) {
+        if let Some(helper) = self.helper.take() {
+            helper.shutdown()
+        }
+    }
+}
+impl Drop for Mac {
+    fn drop(&mut self) {
+        self.stop_helper()
+    }
 }
 impl Platform for Mac {
     fn now_ms(&self) -> u64 {
         self.start.elapsed().as_millis() as u64
     }
     fn sample(&mut self) -> Reading {
-        let now = self.now_ms();
-        if now >= self.next {
-            self.next = now + 500;
-            if let Some(level) = command(
-                "/usr/sbin/sysctl",
-                &["-n", "kern.memorystatus_vm_pressure_level"],
-            )
-            .and_then(|s| match s.trim() {
-                "1" => Some(Level::Normal),
-                "2" => Some(Level::Warning),
-                "4" => Some(Level::Critical),
-                _ => None,
-            }) {
-                self.last = Some((now, level))
-            }
-        }
         Reading {
             footprint: footprint(),
-            available: command("/usr/bin/vm_stat", &[]).and_then(|s| available(&s)),
-            signal: self.last,
+            available: sensors::available(),
+            signal: self.helper.as_ref().and_then(Helper::latest),
         }
     }
 }
-#[test]
-fn stale_signal() {
-    let mut fake = FakePlatform::default();
-    fake.readings.push_back(Reading {
-        signal: Some((0, Level::Normal)),
-        ..Default::default()
-    });
-    let r = fake.sample();
-    assert_eq!(r.level(1999), Level::Normal);
-    assert_eq!(r.level(2000), Level::Warning);
-    assert_eq!(
-        available(
-            "page size of 4096 bytes\nPages free: 10.\nPages speculative: 2.\nFile-backed pages: 3.\nPages purgeable: 1."
-        ),
-        Some(49152)
-    );
+pub fn physical_bytes() -> Option<u64> {
+    sensors::total()
 }
 
-pub fn physical_bytes() -> Option<u64> {
-    if cfg!(target_os = "macos") {
-        command("/usr/sbin/sysctl", &["-n", "hw.memsize"])?
-            .trim()
-            .parse()
-            .ok()
-    } else {
-        None
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stale_signal() {
+        let r = Reading {
+            signal: Some((0, Level::Normal)),
+            ..Default::default()
+        };
+        assert_eq!(r.level(1999), Level::Normal);
+        assert_eq!(r.level(2000), Level::Warning);
+        assert_eq!(capacity(10, 2, 3, 1, 4096), Some(49152));
+        assert_eq!(capacity(1, 2, 3, 1, 4096), None);
+    }
+    #[test]
+    fn heartbeat_without_polling_and_stoppage() {
+        let start = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let helper = Helper::spawn(start, std::time::Duration::from_millis(10), move || {
+            let _ = tx.send(());
+            Some(Level::Normal)
+        })
+        .unwrap();
+        let mut mac = Mac {
+            start,
+            helper: Some(helper),
+        };
+        for _ in 0..3 {
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap()
+        }
+        assert!(mac.sample().signal.unwrap().0 >= 10);
+        let stopped = Instant::now();
+        mac.stop_helper();
+        let sample = mac.sample();
+        assert!(sample.signal.is_none());
+        assert_eq!(sample.level(mac.now_ms()), Level::Warning);
+        assert!(stopped.elapsed() < std::time::Duration::from_secs(2));
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_macos_readings() {
+        let mut mac = Mac::default();
+        let reading = mac.sample();
+        assert!(reading.footprint.unwrap() > 0);
+        assert!(reading.available.unwrap() <= physical_bytes().unwrap());
+        assert!(reading.signal.is_some());
+        mac.stop_helper();
+        assert!(mac.sample().signal.is_none())
     }
 }

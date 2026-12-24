@@ -200,3 +200,22 @@ fn framing() {
     }
     assert!(receive(&[255u8; 4][..]).is_err());
 }
+
+#[derive(Default)]
+pub struct FakeRegistry(std::collections::BTreeSet<String>);
+impl RequestRegistry for FakeRegistry {
+    fn register(&mut self, id: &str) -> bool {
+        self.0.insert(id.to_owned())
+    }
+    fn finish(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+}
+pub struct FakeAuth(pub BTreeMap<String, Vec<String>>);
+impl Authenticator for FakeAuth {
+    fn authorize(&self, key: &str, scope: &str) -> bool {
+        self.0
+            .get(key)
+            .is_some_and(|s| s.iter().any(|x| x == scope))
+    }
+}

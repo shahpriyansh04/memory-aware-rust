@@ -1,0 +1,1 @@
+{"tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<end>", "chat_template": "{% for m in messages %}{{ m.role }}: {{ m.content }}<end>{% endfor %}assistant: "}

@@ -21,34 +21,38 @@ use std::{
 type Shared = Arc<Mutex<MlxBackend>>;
 enum Device {
     Sim(Fake),
-    Real(Shared),
+    Real(Shared, BTreeMap<u64, (f32, f32)>),
 }
 impl Backend for Device {
     fn insert(&mut self, g: u64, id: u64, p: &[u32], n: u64) -> Result<(), String> {
         match self {
             Self::Sim(d) => d.insert(g, id, p, n),
-            Self::Real(d) => d
-                .lock()
-                .unwrap()
-                .insert_sampled(g, id, p, n, (0., 1.), true),
+            Self::Real(d, options) => d.lock().unwrap().insert_sampled(
+                g,
+                id,
+                p,
+                n,
+                options.remove(&id).unwrap_or((0., 1.)),
+                true,
+            ),
         }
     }
     fn step(&mut self, g: u64, c: u64) -> Result<Vec<Advance>, String> {
         match self {
             Self::Sim(d) => d.step(g, c),
-            Self::Real(d) => d.lock().unwrap().step(g, c),
+            Self::Real(d, _) => d.lock().unwrap().step(g, c),
         }
     }
     fn remove(&mut self, g: u64, id: u64) -> Result<(), String> {
         match self {
             Self::Sim(d) => d.remove(g, id),
-            Self::Real(d) => d.lock().unwrap().remove(g, id),
+            Self::Real(d, _) => d.lock().unwrap().remove(g, id),
         }
     }
     fn memory(&self) -> (u64, u64) {
         match self {
             Self::Sim(d) => d.memory(),
-            Self::Real(d) => d.lock().unwrap().memory(),
+            Self::Real(d, _) => d.lock().unwrap().memory(),
         }
     }
 }
@@ -77,6 +81,11 @@ struct Stream {
     shown: usize,
     filter: StopFilter,
     stopped: bool,
+}
+fn sampling_params(v: &Value) -> Option<(f32, f32)> {
+    let t = v.get("temperature").map_or(Some(0.), Value::as_f64)?;
+    let p = v.get("top_p").map_or(Some(1.), Value::as_f64)?;
+    (t >= 0. && t <= f32::MAX as f64 && p > 0. && p <= 1.).then_some((t as f32, p as f32))
 }
 fn class(s: &str) -> Option<Class> {
     serde_json::from_value(json!(s)).ok()
@@ -134,10 +143,11 @@ pub fn run() -> io::Result<()> {
             };
             context = d.context();
             cfg.baseline = d.memory().0;
-            cfg.bytes_per_token = limit(&limits, "bytes_per_token", 57344);
+            cfg.bytes_per_token = d.bytes_per_token();
+            cfg.block = d.block_tokens();
             let d = Arc::new(Mutex::new(d));
             real = Some(d.clone());
-            Device::Real(d)
+            Device::Real(d, BTreeMap::new())
         }
         _ => return emit(state("failed", "unknown backend")),
     };
@@ -196,6 +206,7 @@ pub fn run() -> io::Result<()> {
     let mut deadline = None;
     let mut mac = platform::Mac::default();
     let mut versions = BTreeMap::new();
+    let block = engine.layout();
     loop {
         let now = start.elapsed().as_millis() as u64;
         if heartbeat.is_none_or(|t| now >= t + 500) {
@@ -233,6 +244,15 @@ pub fn run() -> io::Result<()> {
                     trial,
                 );
                 trial = false;
+                if matches!(engine.pressure, Pressure::Constrained | Pressure::Critical)
+                    && let Some(model) = &real
+                {
+                    model
+                        .lock()
+                        .unwrap()
+                        .release_unused()
+                        .map_err(io::Error::other)?;
+                }
             }
         }
         if let Some(end) = deadline {
@@ -250,7 +270,10 @@ pub fn run() -> io::Result<()> {
                 return Ok(());
             }
         }
-        let wait = if engine.is_idle() {
+        let wait = if engine.is_idle()
+            || engine.pressure == Pressure::Unknown
+            || engine.groups().iter().all(|g| engine.paused(g.id)) && engine.waiting().is_empty()
+        {
             50
         } else if real.is_some() {
             0
@@ -280,10 +303,13 @@ pub fn run() -> io::Result<()> {
                             emit(fail(request_id, "draining", None))?
                         } else if lookup(&request_id).is_some() {
                             emit(fail(request_id, "duplicate_request_id", None))?
-                        } else if sampling["temperature"].as_f64().unwrap_or(0.) != 0. {
-                            emit(fail(request_id, "unsupported_field", None))?
-                        } else if let (Some(c), Ok(p)) = (class(&service_class), prompt) {
+                        } else if let (Some(c), Ok(p), Some(params)) =
+                            (class(&service_class), prompt, sampling_params(&sampling))
+                        {
                             seq += 1;
+                            if let Device::Real(_, opts) = engine.backend_mut() {
+                                opts.insert(seq, params);
+                            }
                             streams.insert(
                                 seq,
                                 Stream {
@@ -360,10 +386,58 @@ pub fn run() -> io::Result<()> {
                         };
                         emit(reply(call_id.clone(), generation, err))?
                     }
-                    GetStatus { call_id } => emit(Status {
-                        call_id,
-                        report: json!({"state":if deadline.is_some(){"draining"}else{"ready"},"state_reason":"","model":model.alias,"generation":generation,"pressure":if engine.pressure==Pressure::Trial{Pressure::Constrained}else{engine.pressure},"pressure_source":if cfg!(target_os="macos")&&real.is_some()&&missing.is_empty(){"native"}else{"estimated"},"missing_sensors":missing,"pools":[{"id":"unified","kind":"unified","total":total.unwrap_or(engine.budget()),"budget":engine.budget(),"baseline":baseline,"in_use":engine.memory().0,"reserved":engine.reserved_positions().saturating_mul(bpt),"available":available}]}),
-                    })?,
+                    GetStatus { call_id } => {
+                        let mut requests = vec![];
+                        let mut groups = vec![];
+                        for (g, r) in engine.waiting().iter().map(|r| (None, r)).chain(
+                            engine
+                                .groups()
+                                .iter()
+                                .flat_map(|g| g.rows.iter().map(move |r| (Some(g.id), r))),
+                        ) {
+                            let stream = &streams[&r.id];
+                            let state = match g {
+                                None => "queued",
+                                Some(id) if engine.paused(id) => "paused",
+                                _ if stream.tokens.is_empty() => "prefill",
+                                _ => "decode",
+                            };
+                            requests.push(json!({"id":stream.id,"client_id":engine.client(r.id),"service_class":r.class,"state":state,"reason":engine.reason(r.id),"group_id":g,"prompt_tokens":r.prompt,"generated_tokens":stream.tokens.len(),"max_output_tokens":r.reply}));
+                        }
+                        for g in engine.groups() {
+                            let charge = block.price(g.rows.iter().map(|r| r.positions()));
+                            groups.push(json!({"id":g.id,"service_class":g.rows[0].class,"version":versions.get(&g.id).copied().unwrap_or(1),"paused":engine.paused(g.id),"request_ids":g.rows.iter().map(|r|&streams[&r.id].id).collect::<Vec<_>>(),"reserved":{"unified":charge.positions.saturating_mul(bpt)},"padding_percent":100.*charge.wasted as f64/charge.positions.max(1) as f64}));
+                        }
+                        let state = if deadline.is_some() {
+                            "draining"
+                        } else {
+                            match engine.pressure {
+                                Pressure::Critical => "critical",
+                                Pressure::Normal => "ready",
+                                _ => "constrained",
+                            }
+                        };
+                        let pressure = if engine.pressure == Pressure::Trial {
+                            Pressure::Constrained
+                        } else {
+                            engine.pressure
+                        };
+                        let source =
+                            if cfg!(target_os = "macos") && real.is_some() && missing.is_empty() {
+                                "native"
+                            } else {
+                                "estimated"
+                            };
+                        emit(Status {
+                            call_id,
+                            report: json!({
+                            "state":state,"state_reason":"","model":model.alias,"generation":generation,
+                            "pressure":pressure,"pressure_source":source,"missing_sensors":missing,
+                            "requests":requests,"groups":groups,
+                            "pools":[{"id":"unified","kind":"unified","total":total.unwrap_or(engine.budget()),"budget":engine.budget(),"baseline":baseline,"in_use":engine.memory().0,"reserved":engine.reserved_positions().saturating_mul(bpt),"available":available}]
+                            }),
+                        })?
+                    }
                     Drain { grace_s } => {
                         deadline = Some(now.saturating_add((grace_s * 1000.) as u64));
                         emit(state("draining", ""))?
@@ -372,7 +446,9 @@ pub fn run() -> io::Result<()> {
                 }
             }
         }
-        for e in engine.tick(now) {
+        let events = engine.tick(now);
+        let fatal = events.iter().any(|e| e.kind == "failed_device");
+        for e in events {
             let Some(s) = streams.get_mut(&e.id) else {
                 continue;
             };
@@ -381,14 +457,15 @@ pub fn run() -> io::Result<()> {
                 "queued" => emit(Queued {
                     request_id,
                     prompt_tokens: s.prompt,
-                    reason: None,
+                    reason: engine
+                        .reason(e.id)
+                        .and_then(|r| serde_json::to_value(r).ok())
+                        .and_then(|v| v.as_str().map(String::from))
+                        .filter(|r| r.starts_with("wait_")),
                 })?,
                 "admitted" => {
                     trial |= engine.pressure == Pressure::Trial;
-                    let joined = engine
-                        .groups()
-                        .iter()
-                        .any(|g| g.rows.iter().skip(1).any(|r| r.id == e.id));
+                    let joined = engine.reason(e.id) == Some(crate::policy::Reason::AdmittedJoin);
                     emit(Admitted {
                         request_id,
                         prompt_tokens: s.prompt,
@@ -442,6 +519,9 @@ pub fn run() -> io::Result<()> {
                         finish_reason: if s.stopped { "stop".into() } else { e.kind },
                         usage: json!({"prompt_tokens":s.prompt,"completion_tokens":s.tokens.len()}),
                     })?;
+                    if let Device::Real(_, opts) = engine.backend_mut() {
+                        opts.remove(&e.id);
+                    }
                     streams.remove(&e.id);
                 }
                 k => {
@@ -459,9 +539,15 @@ pub fn run() -> io::Result<()> {
                         code,
                         (k != "reject_pressure").then_some(e.kind),
                     ))?;
+                    if let Device::Real(_, opts) = engine.backend_mut() {
+                        opts.remove(&e.id);
+                    }
                     streams.remove(&e.id);
                 }
             }
+        }
+        if fatal {
+            return Err(io::Error::other("backend stopped"));
         }
     }
 }

@@ -23,12 +23,57 @@ struct Row {
     finished: bool,
 }
 
+#[derive(Deserialize)]
+struct QwenConfig {
+    model_type: String,
+    max_position_embeddings: u64,
+    vocab_size: u64,
+    hidden_size: u64,
+    num_hidden_layers: u64,
+    num_attention_heads: u64,
+    num_key_value_heads: u64,
+    head_dim: Option<u64>,
+}
+impl QwenConfig {
+    fn bytes_per_token(&self, scalar_bytes: u64) -> Result<u64, String> {
+        if self.model_type != "qwen2"
+            || self.max_position_embeddings == 0
+            || self.vocab_size == 0
+            || self.num_attention_heads == 0
+            || self.num_key_value_heads == 0
+            || !self
+                .num_attention_heads
+                .is_multiple_of(self.num_key_value_heads)
+            || !self.hidden_size.is_multiple_of(self.num_attention_heads)
+        {
+            return Err("unsupported Qwen2 configuration".into());
+        }
+        let width = self.hidden_size / self.num_attention_heads;
+        if self.head_dim.is_some_and(|dim| dim != width) {
+            return Err("inconsistent head dimensions".into());
+        }
+        [
+            2,
+            self.num_hidden_layers,
+            self.num_key_value_heads,
+            width,
+            scalar_bytes,
+        ]
+        .into_iter()
+        .try_fold(1u64, u64::checked_mul)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| "invalid KV geometry".to_owned())
+    }
+}
+
 pub struct MlxBackend {
     child: Child,
     output: BufReader<ChildStdout>,
     groups: BTreeMap<u64, BTreeMap<u64, Row>>,
     context: u64,
     vocabulary: u64,
+    bytes_per_token: u64,
+    block_tokens: u64,
     stats: [u64; 4],
     peak: u64,
     control: bool,
@@ -43,6 +88,9 @@ impl MlxBackend {
     }
     fn start(path: &Path, budget: u64, control: bool) -> Result<Self, String> {
         let path = path.canonicalize().map_err(|e| e.to_string())?;
+        let file = std::fs::File::open(path.join("config.json")).map_err(|e| e.to_string())?;
+        let cfg: QwenConfig = serde_json::from_reader(file).map_err(|e| e.to_string())?;
+        cfg.bytes_per_token(1)?;
         let mut weights = 0u64;
         for file in path.read_dir().map_err(|e| e.to_string())? {
             let file = file.map_err(|e| e.to_string())?;
@@ -66,13 +114,22 @@ impl MlxBackend {
             child,
             output,
             groups: BTreeMap::new(),
-            context: 0,
-            vocabulary: 0,
+            context: cfg.max_position_embeddings,
+            vocabulary: cfg.vocab_size,
+            bytes_per_token: 0,
+            block_tokens: 0,
             stats: [0; 4],
             peak: 0,
             control,
         };
-        (model.context, model.vocabulary) = model.call(json!(["load", path, control]))?;
+        // Quantized weights do not determine the actual KV scalar type. Probe one block.
+        let (scalar, block, allocated): (u64, u64, u64) =
+            model.call(json!(["load", path, control]))?;
+        model.bytes_per_token = cfg.bytes_per_token(scalar)?;
+        if block == 0 || model.bytes_per_token.checked_mul(block) != Some(allocated) {
+            return Err("measured KV allocation disagrees with model geometry".into());
+        }
+        model.block_tokens = block;
         if model.stats[0] > budget {
             return Err("loaded model exceeds budget".into());
         }
@@ -116,6 +173,12 @@ impl MlxBackend {
     }
     pub fn reset_peak(&mut self) {
         self.peak = self.stats[0];
+    }
+    pub fn bytes_per_token(&self) -> u64 {
+        self.bytes_per_token
+    }
+    pub fn block_tokens(&self) -> u64 {
+        self.block_tokens
     }
     pub fn context(&self) -> u64 {
         self.context
@@ -299,7 +362,6 @@ class Device:
 
     def load(self, path, control):
         root = Path(path).resolve(strict=True)
-        cfg = json.loads((root / "config.json").read_text())
         self.model, self.tok = utils.load(root, tokenizer_config={"trust_remote_code": False})
         self.control = control
         self.base = self.tok.backend_tokenizer
@@ -308,7 +370,10 @@ class Device:
         if not self.tok.has_chat_template or not self.tok.eos_token_ids:
             raise ValueError("chat template and EOS required")
         self.old_limit = utils.maybe_set_recommended_wired_limit()
-        return [cfg["max_position_embeddings"], cfg["vocab_size"]]
+        probe = [BatchKVCache([0]) for _ in self.model.layers]
+        mx.eval(self.model(mx.array([[0]]), cache=probe))
+        mx.eval([c.state for c in probe])
+        return [probe[0].keys.dtype.size, BatchKVCache.step, sum(c.nbytes for c in probe)]
 
     def insert(self, group, tokens, limit, temp, top_p, stop):
         if group not in self.groups:
@@ -408,6 +473,25 @@ with contextlib.redirect_stdout(sys.stderr):
 mod tests {
     use super::*;
     #[test]
+    fn geometry_uses_kv_heads_and_runtime_precision() {
+        let mut cfg = QwenConfig {
+            model_type: "qwen2".into(),
+            vocab_size: 152064,
+            max_position_embeddings: 32768,
+            hidden_size: 3584,
+            num_hidden_layers: 28,
+            num_attention_heads: 28,
+            num_key_value_heads: 4,
+            head_dim: None,
+        };
+        assert_eq!(cfg.bytes_per_token(2).unwrap(), 56 * 1024);
+        assert_eq!(cfg.bytes_per_token(4).unwrap(), 112 * 1024);
+        cfg.num_hidden_layers = u64::MAX;
+        assert!(cfg.bytes_per_token(2).is_err());
+        cfg.num_attention_heads = 0;
+        assert!(cfg.bytes_per_token(2).is_err());
+    }
+    #[test]
     #[ignore = "requires MLX_MODEL local checkpoint and MLX_PYTHON"]
     fn mlx_group_parity() -> Result<(), String> {
         let path = std::env::var("MLX_MODEL").unwrap();
@@ -426,6 +510,12 @@ mod tests {
                     if event.finish.is_some() {
                         model.remove(0, event.id)?;
                     }
+                }
+                if i == 0 {
+                    assert_eq!(
+                        model.memory().1,
+                        model.block_tokens() * model.bytes_per_token() * ids.len() as u64
+                    );
                 }
                 if i == 0 && ids.len() == 3 {
                     model.remove(0, 2)?;

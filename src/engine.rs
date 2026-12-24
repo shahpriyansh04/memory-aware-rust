@@ -149,6 +149,7 @@ pub struct Engine<B> {
     paused: std::collections::HashSet<u64>,
     ledger: crate::memory::Ledger,
     reservations: HashMap<u64, crate::memory::Reservation>,
+    reasons: BTreeMap<u64, policy::Reason>,
     closed: bool,
 }
 impl<B: Backend> Engine<B> {
@@ -168,11 +169,24 @@ impl<B: Backend> Engine<B> {
             paused: Default::default(),
             ledger: Default::default(),
             reservations: Default::default(),
+            reasons: Default::default(),
             closed: false,
         }
     }
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
+    }
+    pub fn reason(&self, id: u64) -> Option<policy::Reason> {
+        self.reasons.get(&id).copied()
+    }
+    pub fn client(&self, id: u64) -> Option<&str> {
+        self.jobs.get(&id).map(|j| j.client.as_str())
+    }
+    pub fn paused(&self, g: u64) -> bool {
+        self.paused.contains(&g)
+    }
+    pub fn layout(&self) -> crate::memory::Layout {
+        self.cfg.layout()
     }
     pub fn budget(&self) -> u64 {
         self.cfg.budget
@@ -391,6 +405,7 @@ impl<B: Backend> Engine<B> {
             live,
             now,
         );
+        self.reasons = d.reasons;
         for id in d.expires {
             self.finish(id, "expired")
         }

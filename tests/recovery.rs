@@ -157,3 +157,35 @@ fn mlx_subprocess() {
     }
     panic!("missing terminal event")
 }
+#[test]
+fn status_and_cancel() {
+    let mut s = start("fake", "");
+    s.send(job("active", 4096)).unwrap();
+    s.send(Message::GetStatus {
+        call_id: "status".into(),
+    })
+    .unwrap();
+    loop {
+        if let Message::Status { report, .. } = s.next_event().unwrap() {
+            assert_eq!(report["requests"][0]["id"], "active");
+            assert_eq!(report["groups"][0]["request_ids"][0], "active");
+            assert!(report["pools"][0]["reserved"].as_u64().unwrap() > 0);
+            break;
+        }
+    }
+    s.send(Message::Cancel {
+        request_id: "active".into(),
+        reason: None,
+    })
+    .unwrap();
+    loop {
+        match s.next_event().unwrap() {
+            Message::Failed { reason, .. } => {
+                assert_eq!(reason.as_deref(), Some("canceled_client"));
+                break;
+            }
+            Message::Finished { .. } => panic!("cancel ignored"),
+            _ => (),
+        }
+    }
+}
