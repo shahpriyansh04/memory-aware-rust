@@ -109,3 +109,12 @@ weight = 1
 The service starts one supervised process per alias. Each receives its minimum memory first. The weights divide the remaining memory. A model on the command line overrides the list. Replace the simulated names with downloaded and calibrated aliases for real use.
 
 On the operator page, inspect each worker, change the class of a waiting request, pause or resume a group, or preview and apply a unified memory budget. The server checks the group version or settings generation before applying a change. Budget changes survive worker restarts. Restarting the entire service reloads the settings file. Operator credentials are required for `/metrics` and `/api/diagnostics`.
+
+## Packaging and acceptance
+
+Follow the [package and acceptance guide](docs/acceptance.md) to build a local archive, verify an isolated install and removal, or run the release checks. A short local run uses a simulated model and records its limitations in the report.
+
+```sh
+cargo build --release --locked --bins
+target/release/acceptance --quick --seconds 5 --out target/checks
+```

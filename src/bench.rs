@@ -120,7 +120,8 @@ pub fn generate(name: &str, seed: u64) -> Result<Trace, String> {
                     time,
                     draw(),
                 );
-                time -= (1. - draw() as f64 / 4294967296.).ln();
+                let gap = if name == "mixed" { 6.0 } else { 1.0 };
+                time -= gap * (1. - draw() as f64 / 4294967296.).ln();
             }
         }
         "padding-heavy" => {
