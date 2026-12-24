@@ -2,8 +2,8 @@
 use crate::{
     budgets,
     engine::Backend,
+    llama::Runtime,
     memory::{Calibration, Kind, Shape},
-    mlx::MlxBackend,
     platform::private_file,
     protocol::Model,
 };
@@ -31,8 +31,8 @@ struct Table {
 }
 
 fn filename(model: &Model) -> Result<String, String> {
-    if model.backend != "mlx" {
-        return Err("Only MLX calibration is supported".into());
+    if !matches!(model.backend.as_str(), "mlx" | "llamacpp") {
+        return Err("Unsupported calibration backend".into());
     }
     let safe: String = std::path::Path::new(&model.path)
         .file_name()
@@ -52,7 +52,7 @@ fn filename(model: &Model) -> Result<String, String> {
         "{:x}",
         Sha256::digest(format!("{}\n{}", model.backend, model.path))
     );
-    Ok(format!("{safe}-mlx-{}.json", &digest[..8]))
+    Ok(format!("{safe}-{}-{}.json", model.backend, &digest[..8]))
 }
 
 pub fn path(model: &Model) -> Result<PathBuf, String> {
@@ -100,6 +100,25 @@ fn machine() -> (String, String) {
 }
 
 pub fn source(model: &Model) -> Result<String, String> {
+    if model.backend == "llamacpp" {
+        let output = Command::new(crate::llama::python())
+            .args([
+                "-I",
+                "-c",
+                "from importlib.metadata import version;print(version('llama-cpp-python'))",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err("llama-cpp-python unavailable".into());
+        }
+        let (machine, processor) = machine();
+        return Ok(format!(
+            "measured on {machine}, {processor}, CPU, llama-cpp-python {}, revision {}",
+            String::from_utf8_lossy(&output.stdout).trim(),
+            model.revision
+        ));
+    }
     let out = Command::new(std::env::var_os("MLX_PYTHON").unwrap_or_else(|| "python3".into()))
         .args([
             "-I",
@@ -190,16 +209,23 @@ pub fn measure_with_budget(
     let file = path(model)?;
     let source = source(model)?;
     budgets::check_load_peak(model, budget)?;
-    let mut device = MlxBackend::load(model.path.as_ref(), budget)?;
+    let mut device = Runtime::load(model, budget)?;
     if !(1..=32).contains(&rows) || !(8..=device.context()).contains(&positions) || chunk == 0 {
         return Err("Invalid calibration shape".into());
     }
     budgets::warm_up(&mut device, chunk)?;
-    let cache = positions
-        .div_ceil(device.block_tokens())
-        .saturating_mul(device.block_tokens())
-        .saturating_mul(device.bytes_per_token())
-        .saturating_mul(rows as u64);
+    let cache = if let Some(n) = device.cells() {
+        if positions.saturating_mul(rows as u64) > n {
+            return Err("Shape exceeds GGUF cache".into());
+        }
+        0
+    } else {
+        positions
+            .div_ceil(device.block_tokens())
+            .saturating_mul(device.block_tokens())
+            .saturating_mul(device.bytes_per_token())
+            .saturating_mul(rows as u64)
+    };
     let baseline = device.memory().0;
     let pool = crate::memory::Pool {
         budget,
@@ -221,7 +247,7 @@ pub fn measure_with_budget(
         .collect::<Vec<_>>();
     let mut temporary = 0;
     let mut before = device.memory().0;
-    let mut sample = |d: &MlxBackend| {
+    let mut sample = |d: &Runtime| {
         let [after, _, _, peak] = d.measurements();
         temporary = temporary.max(peak.saturating_sub(before.max(after)));
         before = after;

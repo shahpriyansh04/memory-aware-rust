@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
@@ -31,7 +31,7 @@ fn parent(path: &Path) -> &Path {
 #[cfg(unix)]
 fn private(path: &Path, mode: &str) -> io::Result<File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let f = OpenOptions::new()
+    let f = fs::OpenOptions::new()
         .read(true)
         .write(mode != "read")
         .create(mode == "lock")
@@ -50,7 +50,9 @@ fn private(path: &Path, mode: &str) -> io::Result<File> {
     }
     Ok(f)
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+use crate::platform::windows::private;
+#[cfg(not(any(unix, windows)))]
 fn private(_: &Path, _: &str) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -83,8 +85,9 @@ fn atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let result = file
         .write_all(data)
         .and_then(|_| file.sync_all())
-        .and_then(|_| fs::rename(&tmp, path))
-        .and_then(|_| File::open(dir)?.sync_all());
+        .and_then(|_| fs::rename(&tmp, path));
+    #[cfg(unix)]
+    let result = result.and_then(|_| File::open(dir)?.sync_all());
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }

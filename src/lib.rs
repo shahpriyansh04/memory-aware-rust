@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod chat;
 pub mod engine;
 pub mod gateway;
+pub mod llama;
 pub mod memory;
 pub mod mlx;
 pub mod operator;

@@ -1,5 +1,5 @@
 //! Per-pool budget selection and model checks before the engine accepts requests.
-use crate::{engine::Backend, memory::MIB, mlx::MlxBackend, protocol::Model};
+use crate::{engine::Backend, llama::Runtime, memory::MIB, protocol::Model};
 use std::{collections::BTreeMap, fs, io, path::Path};
 
 pub type Budgets = BTreeMap<String, u64>;
@@ -134,39 +134,11 @@ pub fn choose_budgets(pools: &[Capacity<'_>], wanted: Option<&Budgets>) -> Resul
     Ok(result)
 }
 
-#[cfg(target_os = "linux")]
-fn linux_capacity() -> Option<u64> {
-    let info = fs::read_to_string("/proc/meminfo").ok()?;
-    let mut total = info
-        .lines()
-        .find_map(|l| l.strip_prefix("MemTotal:"))?
-        .split_whitespace()
-        .next()?
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(1024)?;
-    for file in [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    ] {
-        if let Some(limit) = fs::read_to_string(file)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-        {
-            total = total.min(limit);
-        }
-    }
-    Some(total)
-}
-
 /// The fake backend models a fixed 24 GiB machine on every CI host.
 pub fn unified(fake: bool, wanted: Option<&Budgets>) -> Result<u64, String> {
     let total = if fake {
         24_576 * MIB
     } else {
-        #[cfg(target_os = "linux")]
-        let capacity = linux_capacity();
-        #[cfg(not(target_os = "linux"))]
         let capacity = crate::platform::physical_bytes();
         capacity.ok_or("Physical memory capacity unavailable.")?
     };
@@ -227,7 +199,7 @@ pub fn check_weights(model: &Model, weights: u64, budget: u64) -> Result<(), Str
 }
 
 /// Reserve group 0 for startup. The policy starts numbering at 1.
-pub fn warm_up(device: &mut MlxBackend, chunk: u64) -> Result<(), String> {
+pub fn warm_up(device: &mut Runtime, chunk: u64) -> Result<(), String> {
     let mut prompt = device.render(&[("user".into(), "Hello".into())])?;
     prompt.truncate(64);
     device.insert(0, 0, &prompt, 4)?;
@@ -238,7 +210,7 @@ pub fn warm_up(device: &mut MlxBackend, chunk: u64) -> Result<(), String> {
             return device.release_unused();
         }
     }
-    Err("MLX warm-up failed to complete.".into())
+    Err("Model warm-up failed to complete.".into())
 }
 
 #[cfg(test)]

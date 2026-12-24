@@ -2,7 +2,7 @@
 //! on separate threads. The MLX session serializes device operations.
 use crate::{
     engine::{Advance, Backend, Engine, Fake, StopFilter},
-    mlx::MlxBackend,
+    llama::Runtime,
     platform::{self, Level, Platform},
     policy::{Class, Config, Pressure},
     protocol::{
@@ -18,7 +18,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-type Shared = Arc<Mutex<MlxBackend>>;
+type Shared = Arc<Mutex<Runtime>>;
 enum Device {
     Sim(Fake),
     Real(Shared, BTreeMap<u64, (f32, f32)>),
@@ -147,12 +147,12 @@ pub fn run() -> io::Result<()> {
     let mut real = None;
     let device = match model.backend.as_str() {
         "fake" => Device::Sim(Fake::default()),
-        "mlx" => {
+        "mlx" | "llamacpp" => {
             cfg.calibration =
                 Some(crate::calibration::find(&model).unwrap_or_else(|e| refused(&e)));
             crate::budgets::check_load_peak(&model, cfg.budget).unwrap_or_else(|e| refused(&e));
-            let mut d = MlxBackend::load(model.path.as_ref(), cfg.budget).unwrap_or_else(|_| {
-                refused("Could not load the model. Check its files and MLX installation.")
+            let mut d = Runtime::load(&model, cfg.budget).unwrap_or_else(|_| {
+                refused("Could not load the model. Check files and backend installation.")
             });
             crate::budgets::warm_up(&mut d, cfg.chunk)
                 .unwrap_or_else(|_| refused("Model warm-up failed."));
@@ -161,6 +161,10 @@ pub fn run() -> io::Result<()> {
             cfg.baseline = d.memory().0;
             cfg.bytes_per_token = d.bytes_per_token();
             cfg.block = d.block_tokens();
+            cfg.cells = d.cells();
+            if cfg.cells.is_some() {
+                cfg.max_active = cfg.max_active.min(64);
+            }
             let d = Arc::new(Mutex::new(d));
             real = Some(d.clone());
             Device::Real(d, BTreeMap::new())
@@ -173,12 +177,19 @@ pub fn run() -> io::Result<()> {
     let baseline = cfg.baseline;
     let bpt = cfg.bytes_per_token;
     let block_tokens = cfg.block;
+    let cells = cfg.cells;
+    let pool_id = if cells.is_some() {
+        "cells:unified"
+    } else {
+        "unified"
+    };
+    let layout = if cells.is_some() { "cells" } else { "dense" };
     let mut engine = Engine::new(device, cfg);
     engine.context = context;
     assert!(engine.set_victim_order(victim_order));
     intake.tokenize(jobs, tx, real.clone());
     emit(Ready {
-        model: json!({"alias":model.alias,"context_tokens":context,"geometry":{"layout":"dense","bytes_per_token":bpt,"block_tokens":block_tokens,"pool":"unified"}}),
+        model: json!({"alias":model.alias,"context_tokens":context,"geometry":{"layout":layout,"bytes_per_token":bpt,"block_tokens":block_tokens,"pool":pool_id}}),
     })?;
     emit(state("ready", ""))?;
     let start = Instant::now();
@@ -196,7 +207,7 @@ pub fn run() -> io::Result<()> {
     let mut seq = 0;
     let mut streams = BTreeMap::<u64, Stream>::new();
     let mut deadline = None;
-    let mut mac = platform::Mac::default();
+    let mut mac = platform::Native::default();
 
     let simulation = std::env::var_os("ENGINE_FAKE_ROOT")
         .filter(|_| real.is_none())
@@ -212,7 +223,7 @@ pub fn run() -> io::Result<()> {
         let now = start.elapsed().as_millis() as u64;
         if heartbeat.is_none_or(|t| now >= t + 500) {
             heartbeat = Some(now);
-            if (cfg!(target_os = "macos") && real.is_some()) || simulation.is_some() {
+            if real.is_some() || simulation.is_some() {
                 let r = if let Some(path) = &simulation {
                     let level = match std::fs::read_to_string(path).unwrap_or_default().trim() {
                         "normal" => Some(Level::Normal),
@@ -383,7 +394,7 @@ pub fn run() -> io::Result<()> {
                         }
                         for g in engine.groups() {
                             let charge = block.price(g.rows.iter().map(|r| r.positions()));
-                            groups.push(json!({"id":g.id,"service_class":g.rows[0].class,"version":1,"paused":engine.paused(g.id),"request_ids":g.rows.iter().map(|r|&streams[&r.id].id).collect::<Vec<_>>(),"reserved":{"unified":charge.positions.saturating_mul(bpt)},"padding_percent":100.*charge.wasted as f64/charge.positions.max(1) as f64}));
+                            groups.push(json!({"id":g.id,"service_class":g.rows[0].class,"version":1,"paused":engine.paused(g.id),"request_ids":g.rows.iter().map(|r|&streams[&r.id].id).collect::<Vec<_>>(),"reserved":{(pool_id):charge.positions.saturating_mul(bpt)},"padding_percent":100.*charge.wasted as f64/charge.positions.max(1) as f64}));
                         }
                         let state = if deadline.is_some() {
                             "draining"
@@ -399,19 +410,27 @@ pub fn run() -> io::Result<()> {
                         } else {
                             engine.pressure
                         };
-                        let source =
-                            if cfg!(target_os = "macos") && real.is_some() && missing.is_empty() {
-                                "native"
-                            } else {
-                                "estimated"
-                            };
+                        let source = if !platform::estimated_pressure()
+                            && real.is_some()
+                            && missing.is_empty()
+                        {
+                            "native"
+                        } else {
+                            "estimated"
+                        };
+                        let reserved = engine.reserved_positions().saturating_mul(bpt);
+                        let mut pools = json!([{"id":"unified","kind":"unified","total":total.unwrap_or(engine.budget()),"budget":engine.budget(),"baseline":baseline,"in_use":engine.memory().0,"reserved":if cells.is_some(){0}else{reserved},"available":available,"projected_peak":engine.projected_peak()}]);
+                        if let Some(count) = cells {
+                            let cap = count.saturating_mul(bpt);
+                            pools.as_array_mut().unwrap().push(json!({"id":pool_id,"kind":"cells","total":cap,"budget":cap,"baseline":0,"in_use":reserved,"reserved":reserved,"available":cap.saturating_sub(reserved),"projected_peak":reserved}));
+                        }
                         emit(Status {
                             call_id,
                             report: json!({
                             "state":state,"state_reason":"","model":model.alias,"generation":generation,
                             "pressure":pressure,"pressure_source":source,"missing_sensors":missing,
                             "requests":requests,"groups":groups,
-                            "pools":[{"id":"unified","kind":"unified","total":total.unwrap_or(engine.budget()),"budget":engine.budget(),"baseline":baseline,"in_use":engine.memory().0,"reserved":engine.reserved_positions().saturating_mul(bpt),"available":available,"projected_peak":engine.projected_peak()}]
+                            "pools":pools
                             }),
                         })?
                     }
