@@ -421,6 +421,200 @@ pub fn router() -> Router<App> {
             get(|| async { asset("text/javascript", include_str!("ui/app.js")) }),
         )
 }
+fn control_error(code: &str, param: Option<&str>, mut details: Value) -> Response {
+    let status = match code {
+        "invalid_request" | "unsupported_field" => StatusCode::BAD_REQUEST,
+        "body_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+        "request_not_found" | "group_not_found" => StatusCode::NOT_FOUND,
+        "device_unavailable" | "loading" | "draining" => StatusCode::SERVICE_UNAVAILABLE,
+        "insufficient_scope" => StatusCode::FORBIDDEN,
+        _ => StatusCode::CONFLICT,
+    };
+    let message = details
+        .as_object_mut()
+        .and_then(|o| o.remove("message"))
+        .unwrap_or_else(|| json!(code.replace('_', " ")));
+    let mut body = json!({"error":{"type":"invalid_request_error","code":code,"param":param,"message":message},"retryable":status.is_server_error()});
+    if details.is_object() {
+        body["details"] = details
+    }
+    (status, Json(body)).into_response()
+}
+fn refused(code: &str) -> Response {
+    control_error(code, None, Value::Null)
+}
+fn invalid(field: &str) -> Response {
+    control_error("invalid_request", Some(field), Value::Null)
+}
+fn unavailable(a: &App) -> Option<Response> {
+    match a.worker.state().as_str() {
+        "loading" | "starting" => Some(refused("loading")),
+        "failed" | "stopped" => Some(refused("device_unavailable")),
+        _ => None,
+    }
+}
+async fn read_control(body: axum::body::Body, fields: &[&str]) -> Result<Value, Response> {
+    let raw = axum::body::to_bytes(body, 16 * 1024)
+        .await
+        .map_err(|_| refused("body_too_large"))?;
+    let value: Value = serde_json::from_slice(&raw).map_err(|_| refused("invalid_request"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| refused("invalid_request"))?;
+    if let Some(name) = object.keys().find(|name| !fields.contains(&name.as_str())) {
+        let field: String = name.chars().take(64).collect();
+        return Err(control_error(
+            "unsupported_field",
+            Some(&field),
+            Value::Null,
+        ));
+    }
+    Ok(value)
+}
+fn decimal(text: &str) -> Option<u64> {
+    if !(1..=15).contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+fn version(headers: &axum::http::HeaderMap) -> Option<u64> {
+    let mut values = headers.get_all("if-match").iter();
+    let raw = values.next()?.to_str().ok()?.trim();
+    if values.next().is_some() {
+        return None;
+    }
+    decimal(if let Some(v) = raw.strip_prefix('"') {
+        v.strip_suffix('"')?
+    } else {
+        raw
+    })
+}
+async fn change_class(
+    State(a): State<App>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    body: axum::body::Body,
+) -> Response {
+    if !p.operator {
+        return refused("insufficient_scope");
+    }
+    let input = match read_control(body, &["service_class"]).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(class @ ("interactive" | "normal" | "background")) = input["service_class"].as_str()
+    else {
+        return invalid("service_class");
+    };
+    let Some((request_id, v, done)) = a.worker.registry.lookup(&p, &id) else {
+        return refused("request_not_found");
+    };
+    if done {
+        return refused("invalid_state");
+    }
+    if let Some(r) = unavailable(&a) {
+        return r;
+    }
+    let Some(w) = a.worker.select(v["model"].as_str().unwrap_or("")) else {
+        return refused("request_not_found");
+    };
+    let command = Message::SetClass {
+        call_id: crate::chat::unique(),
+        request_id: request_id.clone(),
+        service_class: class.into(),
+    };
+    if let Err(e) = w.checked(command).await {
+        return refused(&e);
+    }
+    let mut book = w.registry.0.lock().unwrap();
+    if let Some(r) = book.records.iter_mut().find(|r| r.internal == request_id) {
+        class.clone_into(&mut r.class)
+    }
+    Json(json!({"id":id,"service_class":class})).into_response()
+}
+async fn group(
+    State(a): State<App>,
+    Extension(p): Extension<Principal>,
+    Path((id, action)): Path<(String, String)>,
+    h: axum::http::HeaderMap,
+) -> Response {
+    if !p.operator {
+        return refused("insufficient_scope");
+    }
+    let pause = match action.as_str() {
+        "pause" => true,
+        "resume" => false,
+        _ => return error(StatusCode::NOT_FOUND, "invalid_request"),
+    };
+    let Some(id) = decimal(&id) else {
+        return refused("request_not_found");
+    };
+    let Some(version) = version(&h) else {
+        return invalid("If-Match");
+    };
+    if let Some(r) = unavailable(&a) {
+        return r;
+    }
+    match a.worker.group_action(id, version, pause).await {
+        Ok(()) => Json(json!({"id":id,"paused":pause})).into_response(),
+        Err(e) => refused(&e),
+    }
+}
+async fn settings(
+    State(a): State<App>,
+    Extension(p): Extension<Principal>,
+    body: axum::body::Body,
+) -> Response {
+    if !p.operator {
+        return refused("insufficient_scope");
+    }
+    let input = match read_control(body, &["mode", "generation", "budget_mib"]).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let apply = match input["mode"].as_str() {
+        Some("apply") => true,
+        Some("preview") => false,
+        _ => return invalid("mode"),
+    };
+    let Some(generation) = input["generation"].as_u64() else {
+        return invalid("generation");
+    };
+    let Some(pools) = input["budget_mib"].as_object() else {
+        return invalid("budget_mib");
+    };
+    for (pool, size) in pools {
+        let field: String = format!("budget_mib.{pool}").chars().take(64).collect();
+        let Some(mib) = size.as_u64().filter(|v| (1..=1 << 40).contains(v)) else {
+            return invalid(&field);
+        };
+        if mib < 1024 {
+            return control_error(
+                "invalid_request",
+                Some(&field),
+                json!({"message":"A budget must be at least 1,024 MiB."}),
+            );
+        }
+        if pool != "unified" {
+            return invalid(&field);
+        }
+    }
+    let Some(mib) = input["budget_mib"]["unified"].as_u64() else {
+        return invalid("budget_mib");
+    };
+    if let Some(r) = unavailable(&a) {
+        return r;
+    }
+    match a
+        .worker
+        .detailed_budget(generation, mib * crate::memory::MIB, apply)
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err((code, details)) => control_error(&code, None, details),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,117 +662,5 @@ mod tests {
             json!({"queue_wait_s":2.5,"prefill_s":0.18,"time_to_first_text_s":2.7,"total_s":3.0})
         );
         assert!(!v.to_string().contains("sensitive"));
-    }
-}
-
-fn refused(code: &str) -> Response {
-    error(
-        match code {
-            "invalid_request" => StatusCode::BAD_REQUEST,
-            "request_not_found" | "group_not_found" => StatusCode::NOT_FOUND,
-            "device_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
-            "insufficient_scope" => StatusCode::FORBIDDEN,
-            _ => StatusCode::CONFLICT,
-        },
-        code,
-    )
-}
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Change {
-    service_class: String,
-}
-async fn change_class(
-    State(a): State<App>,
-    Extension(p): Extension<Principal>,
-    Path(id): Path<String>,
-    Json(change): Json<Change>,
-) -> Response {
-    if !p.operator {
-        return refused("insufficient_scope");
-    }
-    if !matches!(
-        change.service_class.as_str(),
-        "interactive" | "normal" | "background"
-    ) {
-        return refused("invalid_request");
-    }
-    let Some((request_id, v, false)) = a.worker.registry.lookup(&p, &id) else {
-        return refused("request_not_found");
-    };
-    let Some(w) = a.worker.select(v["model"].as_str().unwrap_or("")) else {
-        return refused("request_not_found");
-    };
-    let command = Message::SetClass {
-        call_id: crate::chat::unique(),
-        request_id: request_id.clone(),
-        service_class: change.service_class.clone(),
-    };
-    if let Err(e) = w.checked(command).await {
-        return refused(&e);
-    }
-    let mut book = w.registry.0.lock().unwrap();
-    if let Some(r) = book.records.iter_mut().find(|r| r.internal == request_id) {
-        r.class.clone_from(&change.service_class)
-    }
-    Json(json!({"id":id,"service_class":change.service_class})).into_response()
-}
-async fn group(
-    State(a): State<App>,
-    Extension(p): Extension<Principal>,
-    Path((id, action)): Path<(u64, String)>,
-    h: axum::http::HeaderMap,
-) -> Response {
-    if !p.operator {
-        return refused("insufficient_scope");
-    }
-    let pause = match action.as_str() {
-        "pause" => true,
-        "resume" => false,
-        _ => return error(StatusCode::NOT_FOUND, "invalid_request"),
-    };
-    let Some(version) = h
-        .get("if-match")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-    else {
-        return refused("invalid_request");
-    };
-    match a.worker.group_action(id, version, pause).await {
-        Ok(()) => Json(json!({"id":id,"paused":pause})).into_response(),
-        Err(e) => refused(&e),
-    }
-}
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BudgetChange {
-    generation: u64,
-    mode: String,
-    budget_mib: std::collections::BTreeMap<String, u64>,
-}
-async fn settings(
-    State(a): State<App>,
-    Extension(p): Extension<Principal>,
-    Json(b): Json<BudgetChange>,
-) -> Response {
-    if !p.operator {
-        return refused("insufficient_scope");
-    }
-    let apply = match b.mode.as_str() {
-        "apply" => true,
-        "preview" => false,
-        _ => return refused("invalid_request"),
-    };
-    let Some(amount) = b
-        .budget_mib
-        .get("unified")
-        .filter(|_| b.budget_mib.len() == 1)
-        .and_then(|v| v.checked_mul(crate::memory::MIB))
-    else {
-        return refused("invalid_request");
-    };
-    match a.worker.budget_action(b.generation, amount, apply).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => refused(&e),
     }
 }

@@ -44,7 +44,7 @@ impl Capacity<'_> {
     }
 }
 
-fn grouped(value: u64) -> String {
+pub(crate) fn grouped(value: u64) -> String {
     let digits = value.to_string();
     let mut output = String::new();
     for (i, ch) in digits.chars().enumerate() {
@@ -135,7 +135,7 @@ pub fn choose_budgets(pools: &[Capacity<'_>], wanted: Option<&Budgets>) -> Resul
 }
 
 /// The fake backend models a fixed 24 GiB machine on every CI host.
-pub fn unified(fake: bool, wanted: Option<&Budgets>) -> Result<u64, String> {
+pub(crate) fn unified_capacity(fake: bool) -> Result<Capacity<'static>, String> {
     let total = if fake {
         24_576 * MIB
     } else {
@@ -148,7 +148,10 @@ pub fn unified(fake: bool, wanted: Option<&Budgets>) -> Result<u64, String> {
         total,
         used_by_others: 0,
     };
-    Ok(choose_budgets(&[pool], wanted)?["unified"])
+    Ok(pool)
+}
+pub fn unified(fake: bool, wanted: Option<&Budgets>) -> Result<u64, String> {
+    Ok(choose_budgets(&[unified_capacity(fake)?], wanted)?["unified"])
 }
 
 /// Metadata only. An unreadable shard invalidates the total instead of reducing it.

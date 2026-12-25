@@ -118,7 +118,11 @@ impl Dispatcher {
             return self.local_status().await;
         };
         let plan = f.plan.lock().await;
-        let shares = plan.shares(plan.total)?;
+        let shares = if f.workers.len() == 1 {
+            vec![plan.total]
+        } else {
+            plan.shares(plan.total)?
+        };
         let mut reports = vec![];
         let mut groups = vec![];
         let mut requests = vec![];
@@ -191,7 +195,9 @@ impl Dispatcher {
     pub async fn group_action(&self, id: u64, version: u64, pause: bool) -> Result<(), String> {
         let (w, group_id) = match &self.fleet {
             Some(f) if f.workers.len() > 1 => (
-                f.workers.get((id % 8) as usize).ok_or("group_not_found")?,
+                f.workers
+                    .get((id % 8) as usize)
+                    .ok_or("request_not_found")?,
                 id / 8,
             ),
             _ => (self, id),
@@ -240,7 +246,7 @@ impl Dispatcher {
                 generation,
             }
         };
-        self.checked(cmd).await
+        self.control(cmd).await
     }
     pub async fn budget_action(
         &self,
@@ -248,51 +254,145 @@ impl Dispatcher {
         amount: u64,
         apply: bool,
     ) -> Result<Value, String> {
-        let f = self.fleet.as_ref().ok_or("invalid_state")?;
+        self.detailed_budget(generation, amount, apply)
+            .await
+            .map_err(|(code, _)| code)
+    }
+    pub async fn detailed_budget(
+        &self,
+        generation: u64,
+        amount: u64,
+        apply: bool,
+    ) -> Result<Value, (String, Value)> {
+        use crate::budgets::{grouped, unified_capacity};
+        let unavailable = || ("device_unavailable".to_owned(), Value::Null);
+        let f = self.fleet.as_ref().ok_or_else(unavailable)?;
         let mut plan = f.plan.lock().await;
+        let mut details = json!({"generation":plan.generation,"projected_mib":{},"blockers":[]});
         if plan.generation != generation {
-            return Err("stale_version".into());
+            return Err(("stale_version".into(), details));
         }
         if plan.gpu_host.is_some() {
-            return Err("invalid_state".into());
+            return Err(("invalid_state".into(), Value::Null));
         }
-        let requested = [("unified".into(), amount)].into();
-        crate::budgets::unified(plan.simulated, Some(&requested)).map_err(|_| "invalid_request")?;
-        let shares = plan.shares(amount).map_err(|_| "budget_exceeded")?;
-        let old = plan.shares(plan.total)?;
+        let (min, max) = unified_capacity(plan.simulated)
+            .map_err(|_| unavailable())?
+            .allowed();
+        if !(min..=max).contains(&amount) {
+            let limit = if amount < min {
+                format!("at least {}", grouped(min / MIB))
+            } else {
+                format!("at most {}", grouped(max / MIB))
+            };
+            return Err((
+                "invalid_request".into(),
+                json!({"message":format!("The budget of unified can be {limit} MiB.")}),
+            ));
+        }
+        let shares = if f.workers.len() == 1 {
+            vec![amount]
+        } else {
+            plan.shares(amount).map_err(|reason| {
+                details["message"] = json!(reason);
+                ("unsafe_budget".into(), details.clone())
+            })?
+        };
+        let old = if f.workers.len() == 1 {
+            vec![plan.total]
+        } else {
+            plan.shares(plan.total).map_err(|_| unavailable())?
+        };
         let mut peak = 0u64;
         let mut versions = vec![];
+        let mut blocked = vec![];
+        let mut messages = vec![];
+        let mut unsafe_change = false;
         for (i, w) in f.workers.iter().enumerate() {
-            let v = w.local_status().await?["generation"]
+            let v = w.local_status().await.map_err(|_| unavailable())?["generation"]
                 .as_u64()
-                .ok_or("device_unavailable")?;
+                .ok_or_else(unavailable)?;
             versions.push(v);
-            if let Message::Reply { projected, .. } = w.change_share(shares[i], v, false).await? {
-                peak = peak.saturating_add(projected.get("unified").copied().unwrap_or_default());
+            let Message::Reply {
+                error,
+                projected,
+                message,
+                blockers,
+                ..
+            } = w
+                .change_share(shares[i], v, false)
+                .await
+                .map_err(|_| unavailable())?
+            else {
+                return Err(unavailable());
+            };
+            if !apply && !message.is_empty() {
+                messages.push(message)
+            }
+            peak = peak.saturating_add(projected.get("unified").copied().unwrap_or_default());
+            if let Some(code) = error {
+                if code != "unsafe_budget" {
+                    return Err((code, details));
+                }
+                unsafe_change = true;
+                blocked.extend(blockers);
             }
         }
-        if apply {
+        details["projected_mib"]["unified"] = json!(peak.div_ceil(MIB));
+        if unsafe_change {
+            details["blockers"] = json!(blocked);
+            return Err(("unsafe_budget".into(), details));
+        }
+        if apply && amount != plan.total {
             for (i, w) in f.workers.iter().enumerate() {
-                if let Err(e) = w.change_share(shares[i], versions[i], true).await {
-                    for j in (0..i).rev() {
-                        if f.workers[j]
-                            .change_share(old[j], versions[j] + 1, true)
-                            .await
-                            .is_err()
-                        {
-                            self.stop(0.);
-                            return Err("device_unavailable".into());
-                        }
-                    }
-                    return Err(e);
+                if shares[i] == old[i] {
+                    continue;
                 }
+                let failure = match w.change_share(shares[i], versions[i], true).await {
+                    Ok(Message::Reply {
+                        error: None,
+                        message,
+                        ..
+                    }) => {
+                        if !message.is_empty() {
+                            messages.push(message)
+                        }
+                        continue;
+                    }
+                    Ok(Message::Reply {
+                        error: Some(code),
+                        blockers,
+                        ..
+                    }) => {
+                        details["blockers"] = json!(blockers);
+                        code
+                    }
+                    _ => {
+                        self.stop(0.);
+                        return Err(unavailable());
+                    }
+                };
+                for j in (0..i).rev() {
+                    if shares[j] != old[j]
+                        && !matches!(
+                            f.workers[j]
+                                .change_share(old[j], versions[j] + 1, true)
+                                .await,
+                            Ok(Message::Reply { error: None, .. })
+                        )
+                    {
+                        self.stop(0.);
+                        return Err(unavailable());
+                    }
+                }
+                return Err((failure, details));
             }
             plan.total = amount;
             plan.generation += 1;
         }
-        Ok(
-            json!({"generation":plan.generation,"applied":apply,"projected_mib":{"unified":peak.div_ceil(MIB)},"blockers":[]}),
-        )
+        details["generation"] = json!(plan.generation);
+        details["applied"] = json!(apply);
+        details["message"] = json!(messages.join(" "));
+        Ok(details)
     }
 }
 #[cfg(test)]
