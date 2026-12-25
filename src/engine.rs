@@ -127,6 +127,7 @@ impl StopFilter {
 }
 
 struct Job {
+    expires_at: u64,
     client: String,
     prompt: Vec<u32>,
     group: Option<u64>,
@@ -272,9 +273,24 @@ impl<B: Backend> Engine<B> {
     pub fn preview_budget(&self, bytes: u64) -> bool {
         self.preview(bytes).safe
     }
+    pub(crate) fn impossible_waiters(&self, bytes: u64) -> Vec<u64> {
+        if bytes >= self.budget() || self.waiting.is_empty() {
+            return vec![];
+        }
+        let mut cfg = self.cfg.clone();
+        cfg.budget = bytes;
+        self.waiting
+            .iter()
+            .filter(|r| policy::check_alone(&cfg, r).is_some())
+            .map(|r| r.id)
+            .collect()
+    }
     pub fn apply_budget(&mut self, bytes: u64) -> bool {
         if !self.preview_budget(bytes) {
             return false;
+        }
+        for id in self.impossible_waiters(bytes) {
+            self.finish(id, "reject_budget");
         }
         self.cfg.budget = bytes;
         true
@@ -283,12 +299,25 @@ impl<B: Backend> Engine<B> {
         self.finish(id, "stop")
     }
     pub fn set_class(&mut self, id: u64, class: Class) -> bool {
-        if let Some(row) = self.waiting.iter_mut().find(|r| r.id == id) {
-            row.class = class;
-            true
-        } else {
-            false
+        let Some(row) = self.waiting.iter().find(|r| r.id == id) else {
+            return false;
+        };
+        self.set_class_at(id, class, row.arrival_ms)
+    }
+    /// Class changes preserve FIFO age and may only extend a live deadline.
+    pub fn set_class_at(&mut self, id: u64, class: Class, now: u64) -> bool {
+        let Some(row) = self.waiting.iter_mut().find(|r| r.id == id) else {
+            return false;
+        };
+        let job = self.jobs.get_mut(&id).expect("queued job");
+        if now >= job.expires_at {
+            return false;
         }
+        if row.class != class {
+            row.class = class;
+            job.expires_at = job.expires_at.max(self.cfg.deadline(class, now));
+        }
+        true
     }
     pub fn pause_group(&mut self, group: u64, paused: bool) -> bool {
         if !self.groups.iter().any(|g| g.id == group) {
@@ -371,6 +400,7 @@ impl<B: Backend> Engine<B> {
         self.jobs.insert(
             id,
             Job {
+                expires_at: self.cfg.deadline(class, now_ms),
                 client: client.into(),
                 prompt,
                 group: None,
@@ -482,7 +512,7 @@ impl<B: Backend> Engine<B> {
     }
     fn dispatch(&mut self, now: u64) {
         let (used, live) = self.backend.memory();
-        let d = policy::decide(
+        let d = policy::decide_with_deadline(
             &self.cfg,
             &self.groups,
             &self.waiting,
@@ -491,6 +521,7 @@ impl<B: Backend> Engine<B> {
             used,
             live,
             now,
+            |row| self.jobs[&row.id].expires_at,
         );
         self.reasons = d.reasons;
         for id in d.expires {
@@ -615,6 +646,45 @@ impl<B: Backend> Engine<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lowering_budget_ends_only_impossible_waiters() {
+        let mut e = Engine::new(Fake::default(), Config::default());
+        e.pressure = Pressure::Constrained;
+        e.submit(1, "a", Class::Normal, vec![1], 24000, 0).unwrap();
+        e.submit(2, "a", Class::Normal, vec![1], 8, 0).unwrap();
+        let reduced = 2700 * crate::memory::MIB;
+        assert_eq!(e.impossible_waiters(reduced), [1]);
+        assert_eq!(e.waiting().len(), 2);
+        assert!(e.apply_budget(reduced));
+        assert_eq!(e.waiting()[0].id, 2);
+        assert!(
+            e.tick(2)
+                .iter()
+                .any(|ev| ev.id == 1 && ev.kind == "reject_budget")
+        );
+    }
+    #[test]
+    fn reclassification_keeps_arrival_and_later_expiry() {
+        let mut e = Engine::new(
+            Fake::default(),
+            Config {
+                timeout_ms: [10, 30, 60],
+                ..Default::default()
+            },
+        );
+        e.pressure = Pressure::Constrained;
+        e.submit(1, "a", Class::Normal, vec![1], 1, 0).unwrap();
+        e.submit(2, "a", Class::Interactive, vec![1], 1, 6).unwrap();
+        assert!(e.set_class_at(1, Class::Interactive, 8));
+        assert_eq!(e.waiting()[0].arrival_ms, 0);
+        assert!(e.set_class_at(2, Class::Normal, 14));
+        assert!(e.set_class_at(1, Class::Interactive, 29));
+        assert!(!e.set_class_at(1, Class::Background, 30));
+        assert!(e.tick(30).iter().any(|m| m.id == 1 && m.kind == "expired"));
+        assert_eq!(e.waiting()[0].id, 2);
+        assert!(!e.tick(43).iter().any(|m| m.kind == "expired"));
+        assert!(e.tick(44).iter().any(|m| m.id == 2 && m.kind == "expired"));
+    }
     #[test]
     fn failure_terminates_every_job_once() {
         let mut e = Engine::new(

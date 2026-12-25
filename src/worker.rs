@@ -374,7 +374,7 @@ pub fn run() -> io::Result<()> {
                     } => {
                         let success = lookup(&request_id)
                             .zip(class(&service_class))
-                            .is_some_and(|(id, c)| engine.set_class(id, c));
+                            .is_some_and(|(id, c)| engine.set_class_at(id, c, now));
                         emit(Reply {
                             call_id,
                             error: (!success).then(|| "invalid_state".into()),
@@ -395,7 +395,7 @@ pub fn run() -> io::Result<()> {
                         version,
                     } => {
                         let error = match versions.get_mut(&group_id) {
-                            None => Some("group_not_found".into()),
+                            None => Some("request_not_found".into()),
                             Some((_, n)) if *n != version => Some("stale_version".into()),
                             Some((_, n)) => {
                                 if engine.pause_group(group_id, pause) {
@@ -403,7 +403,7 @@ pub fn run() -> io::Result<()> {
                                     *n = next_version;
                                     None
                                 } else {
-                                    Some("group_not_found".into())
+                                    Some("request_not_found".into())
                                 }
                             }
                         };
@@ -428,6 +428,15 @@ pub fn run() -> io::Result<()> {
                     } => {
                         let amount = budgets.get("unified").copied().unwrap_or(0);
                         let check = engine.preview(amount);
+                        let count = engine.impossible_waiters(amount).len();
+                        let message = if count > 0 {
+                            format!(
+                                "Waiting requests {} because they cannot fit: {count}.",
+                                if apply { "ended" } else { "that would end" }
+                            )
+                        } else {
+                            String::new()
+                        };
                         let error = if expected == 0 {
                             Some("invalid_state")
                         } else if expected != generation {
@@ -435,13 +444,13 @@ pub fn run() -> io::Result<()> {
                         } else if crate::budgets::unified(real.is_none(), Some(&budgets)).is_err() {
                             Some("invalid_request")
                         } else if !check.safe {
-                            Some("budget_exceeded")
-                        } else if apply {
+                            Some("unsafe_budget")
+                        } else if apply && amount != engine.budget() {
                             if engine.apply_budget(amount) {
                                 generation += 1;
                                 None
                             } else {
-                                Some("budget_exceeded")
+                                Some("unsafe_budget")
                             }
                         } else {
                             None
@@ -454,7 +463,7 @@ pub fn run() -> io::Result<()> {
                         emit(Reply {
                             call_id,
                             error: error.map(String::from),
-                            message: String::new(),
+                            message,
                             projected: check
                                 .projected_peak
                                 .map(|v| [("unified".into(), v)].into())

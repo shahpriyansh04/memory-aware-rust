@@ -564,6 +564,41 @@ pub fn decide(
     live: u64,
     now_ms: u64,
 ) -> Decision {
+    decide_with_deadline(
+        cfg,
+        groups,
+        waiting,
+        cursor,
+        pressure,
+        used,
+        live,
+        now_ms,
+        |r| cfg.deadline(r.class, r.arrival_ms),
+    )
+}
+impl Config {
+    pub(crate) fn deadline(&self, class: Class, now: u64) -> u64 {
+        now.saturating_add(
+            self.timeout_ms[match class {
+                I => 0,
+                N => 1,
+                B => 2,
+            }],
+        )
+    }
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_with_deadline(
+    cfg: &Config,
+    groups: &[Group],
+    waiting: &[Row],
+    cursor: usize,
+    pressure: Pressure,
+    used: u64,
+    live: u64,
+    now_ms: u64,
+    deadline: impl Fn(&Row) -> u64,
+) -> Decision {
     let cursor = cursor % CYCLE.len();
     let small = cfg.chunk.min(cfg.constrained_chunk);
     let mut view = View::new(cfg, used, live);
@@ -580,12 +615,7 @@ pub fn decide(
     let mut ordered = waiting.to_vec();
     ordered.sort_by_key(Row::age);
     ordered.retain(|row| {
-        let ttl = match row.class {
-            I => cfg.timeout_ms[0],
-            N => cfg.timeout_ms[1],
-            B => cfg.timeout_ms[2],
-        };
-        let expired = now_ms.saturating_sub(row.arrival_ms) >= ttl;
+        let expired = now_ms >= deadline(row);
         plan.reasons.insert(
             row.id,
             if expired {
