@@ -145,8 +145,40 @@ pub fn run() -> io::Result<()> {
         .unwrap_or_else(|e| refused(&e));
     let mut context = 32768;
     let mut real = None;
+    let load_trace = if model.backend == "fake" && std::env::var_os("ENGINE_FAKE_GPU").is_some() {
+        std::env::var_os("ENGINE_FAKE_ROOT").and_then(|root| {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            options
+                .open(std::path::PathBuf::from(root).join("loads"))
+                .ok()
+        })
+    } else {
+        None
+    };
+    if let Some(mut trace) = load_trace {
+        use std::io::Write;
+        writeln!(trace, "start {}", model.alias)?;
+        let ms = std::env::var("ENGINE_FAKE_STEP_S")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.);
+        std::thread::sleep(Duration::from_millis(((20000. * ms) as u64).min(2000)));
+        writeln!(trace, "end {}", model.alias)?;
+    }
     let device = match model.backend.as_str() {
-        "fake" => Device::Sim(Fake::default()),
+        "fake" => {
+            cfg.baseline = 1024 * crate::memory::MIB;
+            cfg.temporary = 256 * crate::memory::MIB;
+            let mut device = Fake::default();
+            device.spike = cfg.baseline;
+            Device::Sim(device)
+        }
         "mlx" | "llamacpp" => {
             cfg.calibration =
                 Some(crate::calibration::find(&model).unwrap_or_else(|e| refused(&e)));
@@ -203,7 +235,9 @@ pub fn run() -> io::Result<()> {
         platform::physical_bytes()
     };
     let mut available = None;
-    let generation = 1;
+    let mut generation = limits["generation"].as_u64().unwrap_or(1);
+    let mut versions = BTreeMap::<u64, (Vec<u64>, u64)>::new();
+    let mut next_version = rand::random::<u32>() as u64 + 1;
     let mut seq = 0;
     let mut streams = BTreeMap::<u64, Stream>::new();
     let mut deadline = None;
@@ -328,7 +362,105 @@ pub fn run() -> io::Result<()> {
                         .iter()
                         .find_map(|(i, s)| (s.id == key).then_some(*i))
                 };
+                let apply = matches!(msg, ApplyBudget { .. });
+                let pause = matches!(msg, PauseGroup { .. });
                 match msg {
+                    SetClass {
+                        request_id,
+                        call_id,
+                        service_class,
+                    } => {
+                        let success = lookup(&request_id)
+                            .zip(class(&service_class))
+                            .is_some_and(|(id, c)| engine.set_class(id, c));
+                        emit(Reply {
+                            call_id,
+                            error: (!success).then(|| "invalid_state".into()),
+                            message: String::new(),
+                            projected: Default::default(),
+                            generation: None,
+                            blockers: vec![],
+                        })?
+                    }
+                    PauseGroup {
+                        call_id,
+                        group_id,
+                        version,
+                    }
+                    | ResumeGroup {
+                        call_id,
+                        group_id,
+                        version,
+                    } => {
+                        let error = match versions.get_mut(&group_id) {
+                            None => Some("group_not_found".into()),
+                            Some((_, n)) if *n != version => Some("stale_version".into()),
+                            Some((_, n)) => {
+                                if engine.pause_group(group_id, pause) {
+                                    next_version += 1;
+                                    *n = next_version;
+                                    None
+                                } else {
+                                    Some("group_not_found".into())
+                                }
+                            }
+                        };
+                        emit(Reply {
+                            call_id,
+                            error,
+                            message: String::new(),
+                            projected: Default::default(),
+                            generation: None,
+                            blockers: vec![],
+                        })?
+                    }
+                    ApplyBudget {
+                        call_id,
+                        budgets,
+                        generation: expected,
+                    }
+                    | PreviewBudget {
+                        call_id,
+                        budgets,
+                        generation: expected,
+                    } => {
+                        let amount = budgets.get("unified").copied().unwrap_or(0);
+                        let check = engine.preview(amount);
+                        let error = if expected == 0 {
+                            Some("invalid_state")
+                        } else if expected != generation {
+                            Some("stale_version")
+                        } else if crate::budgets::unified(real.is_none(), Some(&budgets)).is_err() {
+                            Some("invalid_request")
+                        } else if !check.safe {
+                            Some("budget_exceeded")
+                        } else if apply {
+                            if engine.apply_budget(amount) {
+                                generation += 1;
+                                None
+                            } else {
+                                Some("budget_exceeded")
+                            }
+                        } else {
+                            None
+                        };
+                        let blockers = check
+                            .blockers
+                            .iter()
+                            .filter_map(|id| streams.get(id).map(|s| s.id.clone()))
+                            .collect();
+                        emit(Reply {
+                            call_id,
+                            error: error.map(String::from),
+                            message: String::new(),
+                            projected: check
+                                .projected_peak
+                                .map(|v| [("unified".into(), v)].into())
+                                .unwrap_or_default(),
+                            generation: Some(generation),
+                            blockers,
+                        })?
+                    }
                     Submit {
                         request_id,
                         client_id,
@@ -394,7 +526,7 @@ pub fn run() -> io::Result<()> {
                         }
                         for g in engine.groups() {
                             let charge = block.price(g.rows.iter().map(|r| r.positions()));
-                            groups.push(json!({"id":g.id,"service_class":g.rows[0].class,"version":1,"paused":engine.paused(g.id),"request_ids":g.rows.iter().map(|r|&streams[&r.id].id).collect::<Vec<_>>(),"reserved":{(pool_id):charge.positions.saturating_mul(bpt)},"padding_percent":100.*charge.wasted as f64/charge.positions.max(1) as f64}));
+                            groups.push(json!({"id":g.id,"service_class":g.rows[0].class,"version":versions[&g.id].1,"paused":engine.paused(g.id),"request_ids":g.rows.iter().map(|r|&streams[&r.id].id).collect::<Vec<_>>(),"reserved":{(pool_id):charge.positions.saturating_mul(bpt)},"padding_percent":100.*charge.wasted as f64/charge.positions.max(1) as f64}));
                         }
                         let state = if deadline.is_some() {
                             "draining"
@@ -447,6 +579,14 @@ pub fn run() -> io::Result<()> {
             }
         }
         let events = engine.tick(now);
+        versions.retain(|id, _| engine.groups().iter().any(|g| g.id == *id));
+        for g in engine.groups() {
+            let rows: Vec<_> = g.rows.iter().map(|r| r.id).collect();
+            if versions.get(&g.id).is_none_or(|(old, _)| *old != rows) {
+                next_version += 1;
+                versions.insert(g.id, (rows, next_version));
+            }
+        }
         let fatal = events.iter().any(|e| e.kind == "failed_device");
         for e in events {
             let Some(s) = streams.get_mut(&e.id) else {

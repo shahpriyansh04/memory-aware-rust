@@ -130,6 +130,15 @@ impl Intake {
                         report: json!({"state":phase,"state_reason":"","model":null,"generation":1,"pressure":"unknown","pressure_source":"estimated"}),
                     }),
                     GetStatus { .. } => forward(msg),
+                    SetClass { .. }
+                    | PauseGroup { .. }
+                    | ResumeGroup { .. }
+                    | PreviewBudget { .. }
+                    | ApplyBudget { .. }
+                        if ready && !draining =>
+                    {
+                        forward(msg)
+                    }
                     SetClass { call_id, .. }
                     | PauseGroup { call_id, .. }
                     | ResumeGroup { call_id, .. }

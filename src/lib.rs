@@ -12,6 +12,7 @@ pub mod gateway;
 pub mod llama;
 pub mod memory;
 pub mod mlx;
+pub mod observability;
 pub mod operator;
 pub mod policy;
 pub mod security;

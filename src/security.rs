@@ -326,7 +326,7 @@ pub async fn guard(
     };
     let shared =
         (path == "/api/requests" || path.starts_with("/api/requests/")) && req.method() != "PATCH";
-    if !shared && !principal.operator && path.starts_with("/api/") {
+    if !shared && !principal.operator && (path.starts_with("/api/") || path == "/metrics") {
         return reject(StatusCode::FORBIDDEN, "insufficient_scope", None);
     }
     req.extensions_mut().insert(principal);
@@ -336,6 +336,7 @@ pub async fn guard(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    pub models: Vec<ModelChoice>,
     pub model: String,
     pub port: u16,
     pub budget: Value,
@@ -344,8 +345,18 @@ pub struct Settings {
     pub intake: Value,
     pub queue_timeout_s: Value,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelChoice {
+    pub alias: String,
+    #[serde(default = "one")]
+    pub weight: u64,
+}
+fn one() -> u64 {
+    1
+}
 fn defaults() -> Value {
-    json!({"model":"","port":9000,"budget":"auto","shutdown_grace_s":15.0,
+    json!({"models":[],"model":"","port":9000,"budget":"auto","shutdown_grace_s":15.0,
  "limits":{"max_active":8,"max_groups":3,"queue_requests":32,"queue_requests_per_client":8,
  "queue_prompt_tokens":131072,"max_padding_percent":25,"comfort_percent":85,"protect_after_bypasses":8,
  "reserve_prompt_tokens":2048,"reserve_output_tokens":512,"chunk_tokens":256,"constrained_chunk_tokens":64},
@@ -371,6 +382,13 @@ fn assign(dst: &mut Value, path: &str, v: Value) -> Result<(), String> {
         })?;
     }
     let valid = match path {
+        "models" => v.as_array().is_some_and(|list| {
+            list.len() <= 8
+                && list.iter().all(|entry| {
+                    serde_json::from_value::<ModelChoice>(entry.clone())
+                        .is_ok_and(|e| !e.alias.trim().is_empty() && (1..=1000).contains(&e.weight))
+                })
+        }),
         "model" => v
             .as_str()
             .is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control)),
@@ -436,7 +454,15 @@ fn file_settings(path: &Path) -> Result<Value, String> {
 }
 fn parse_settings(v: Value) -> Result<Settings, String> {
     let settings: Settings = serde_json::from_value(v).map_err(|_| INVALID)?;
-    if settings.model.is_empty() {
+    let unique = settings
+        .models
+        .iter()
+        .map(|m| &m.alias)
+        .collect::<std::collections::BTreeSet<_>>();
+    if unique.len() != settings.models.len() {
+        return Err("Duplicate model alias".into());
+    }
+    if settings.model.is_empty() && settings.models.is_empty() {
         return Err("Choose a model in settings or on the command line.".into());
     }
     Ok(settings)
@@ -449,7 +475,16 @@ pub fn load_settings(path: &Path, overrides: Value) -> Result<Settings, String> 
         };
         let name = name.to_ascii_lowercase().replace("__", ".");
         let raw = v.to_str().ok_or(INVALID)?;
-        let value = if name == "model" || raw == "auto" {
+        let value = if name == "models" {
+            let mut choices = vec![];
+            for part in raw.split(',') {
+                let (a, w) = part.split_once('=').unwrap_or((part, "1"));
+                choices.push(
+                    json!({"alias":a.trim(),"weight":w.trim().parse::<u64>().map_err(|_|INVALID)?}),
+                );
+            }
+            json!(choices)
+        } else if name == "model" || raw == "auto" {
             json!(raw)
         } else if name == "budget" && raw.contains('=') {
             let mut table = serde_json::Map::new();

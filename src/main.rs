@@ -29,7 +29,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let option = |name: &str| {
                 args.iter()
-                    .position(|a| a == name)
+                    .rposition(|a| a == name)
                     .and_then(|i| args.get(i + 1))
                     .map(String::as_str)
             };
@@ -152,58 +152,133 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 data.join("settings.toml")
             };
             let cfg = security::load_settings(&file, settings)?;
-            let model = if explicit {
-                if arg(3).is_empty() {
-                    return Err(usage.into());
-                }
-                Model {
-                    alias: alias.into(),
-                    path: std::path::absolute(arg(1))?.to_string_lossy().into_owned(),
-                    revision: arg(3).into(),
-                    backend: backend
-                        .unwrap_or(if gguf { "llamacpp" } else { "mlx" })
-                        .into(),
-                }
-            } else if cfg.model == "fake" {
-                Model {
-                    alias: "fake".into(),
-                    path: "fake".into(),
-                    backend: "fake".into(),
-                    revision: "0".into(),
-                }
+            let choices = if !alias.is_empty() || cfg.models.is_empty() {
+                vec![security::ModelChoice {
+                    alias: cfg.model.clone(),
+                    weight: 1,
+                }]
             } else {
-                catalog::resolve(&root, &cfg.model, backend.unwrap_or(default_backend))?
+                cfg.models
             };
-            let chosen = match cfg.budget {
-                serde_json::Value::String(s) if s == "auto" => None,
-                serde_json::Value::Number(n) => Some(n.as_u64().ok_or("Invalid budget")?),
-                serde_json::Value::Object(map) if map.len() == 1 => Some(
-                    map.get("unified")
-                        .and_then(|v| v.as_u64())
-                        .ok_or("Expected unified pool")?,
-                ),
-                _ => return Err("Invalid memory budget".into()),
-            };
-            let budgets = chosen
-                .map(|n| {
-                    n.checked_mul(1 << 20)
-                        .map(|b| [("unified".to_owned(), b)].into())
-                        .ok_or("Invalid memory budget")
-                })
-                .transpose()?;
-            let budget = memory_aware::budgets::unified(model.backend == "fake", budgets.as_ref())?;
-            if model.backend == "fake" {
-                memory_aware::budgets::check_weights(
-                    &model,
-                    1024 * memory_aware::memory::MIB,
-                    budget,
-                )?;
+            let mut models = Vec::new();
+            for choice in &choices {
+                let name = &choice.alias;
+                let model = if explicit {
+                    if arg(3).is_empty() {
+                        return Err(usage.into());
+                    }
+                    Model {
+                        alias: name.clone(),
+                        path: std::path::absolute(arg(1))?.to_string_lossy().into_owned(),
+                        revision: arg(3).into(),
+                        backend: backend
+                            .unwrap_or(if gguf { "llamacpp" } else { "mlx" })
+                            .into(),
+                    }
+                } else if matches!(name.as_str(), "fake" | "fake-again") {
+                    Model {
+                        alias: name.clone(),
+                        path: "fake".into(),
+                        backend: "fake".into(),
+                        revision: "0".into(),
+                    }
+                } else {
+                    catalog::resolve(&root, name, backend.unwrap_or(default_backend))?
+                };
+                models.push(model);
             }
+            use memory_aware::{
+                budgets::{self, Capacity, Kind},
+                memory::MIB,
+            };
+            let simulated = models.iter().all(|m| m.backend == "fake");
+            if !simulated && models.iter().any(|m| m.backend == "fake") {
+                return Err("Cannot mix simulated and physical devices".into());
+            }
+            let gpu = simulated && std::env::var_os("ENGINE_FAKE_GPU").is_some();
+            let (budget, gpu_host) = if gpu {
+                let caps = [
+                    Capacity {
+                        id: "gpu:0",
+                        kind: Kind::Device,
+                        total: 24576 * MIB,
+                        used_by_others: 0,
+                    },
+                    Capacity {
+                        id: "host",
+                        kind: Kind::Host,
+                        total: 24576 * MIB,
+                        used_by_others: 0,
+                    },
+                ];
+                let chosen = budgets::from_setting(&caps, &cfg.budget)
+                    .map_err(|e| format!("Invalid budget for pool 'gpu:0'. {e}"))?;
+                (chosen["gpu:0"], Some(chosen["host"]))
+            } else {
+                let chosen = match &cfg.budget {
+                    serde_json::Value::String(s) if s == "auto" => None,
+                    serde_json::Value::Number(n) => Some(n.as_u64().ok_or("Invalid budget")?),
+                    serde_json::Value::Object(map) if map.len() == 1 => Some(
+                        map.get("unified")
+                            .and_then(|v| v.as_u64())
+                            .ok_or("Expected unified pool")?,
+                    ),
+                    _ => return Err("Invalid memory budget".into()),
+                };
+                let wanted = chosen.map(|m| [("unified".into(), m * MIB)].into());
+                (budgets::unified(simulated, wanted.as_ref())?, None)
+            };
+            let mut minimum = vec![];
+            for m in &models {
+                let weights = if simulated {
+                    1024 * MIB
+                } else {
+                    budgets::weight_bytes(std::path::Path::new(&m.path))?
+                };
+                if models.len() == 1 {
+                    budgets::check_weights(m, weights, budget)?;
+                }
+                let fixed = weights
+                    .div_ceil(MIB)
+                    .saturating_mul(MIB)
+                    .saturating_add(256 * MIB);
+                let mut floor = 1024 * MIB;
+                loop {
+                    let need = fixed.saturating_add(budgets::safety_margin(floor));
+                    if need <= floor {
+                        break;
+                    }
+                    floor = need;
+                }
+                minimum.push(floor);
+            }
+            if gpu_host.is_some_and(|host| host < 1024 * MIB * models.len() as u64) {
+                return Err("Insufficient host budget for the selected models".into());
+            }
+            let plan = memory_aware::chat::Allocation {
+                minimum,
+                weights: choices.iter().map(|m| m.weight).collect(),
+                total: budget,
+                gpu_host,
+                simulated,
+                generation: 1,
+            };
+            let shares = plan.shares(budget)?;
+            let simulated_table = data.join("simulated-costs-v1.json");
             if arg(0) == "calibrate" {
-                if model.backend == "fake" {
-                    println!("Fake backend uses fixed costs");
+                if simulated {
+                    std::fs::create_dir_all(&data)?;
+                    if !simulated_table.exists() {
+                        use std::io::Write;
+                        platform::private_file(&simulated_table)?
+                            .write_all(br#"{"weights_mib":1024,"block_tokens":256}"#)?;
+                    }
+                    println!("Recorded fixed simulated costs");
                     return Ok(());
                 }
+                let [model] = models.as_slice() else {
+                    return Err("Choose one model to calibrate".into());
+                };
                 let (positions, rows) = if explicit {
                     (arg(4).parse()?, arg(5).parse()?)
                 } else {
@@ -215,7 +290,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "{}",
                     calibration::measure_with_budget(
-                        &model,
+                        model,
                         positions,
                         rows,
                         cfg.limits["chunk_tokens"].as_u64().unwrap_or(256),
@@ -228,12 +303,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut limits = cfg.limits;
             limits["intake"] = cfg.intake;
             limits["queue_timeout_s"] = cfg.queue_timeout_s;
-            let load = Message::Load {
-                model,
-                budgets,
-                limits,
-                victim_order: 0,
-            };
+            if simulated
+                && std::env::var_os("ENGINE_FAKE_ROOT").is_some()
+                && !simulated_table.is_file()
+            {
+                return Err("Missing simulated costs. Run: engine calibrate fake (Rust CLI: memory-aware calibrate fake)".into());
+            }
+            let loads = models
+                .into_iter()
+                .zip(shares)
+                .enumerate()
+                .map(|(i, (model, share))| Message::Load {
+                    model,
+                    budgets: Some([("unified".into(), share)].into()),
+                    limits: limits.clone(),
+                    victim_order: i.min(4) as u8,
+                })
+                .collect();
             std::panic::set_hook(Box::new(|_| eprintln!("Service error")));
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -242,7 +328,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .block_on(app::serve(
                     security::KeyStore::new(&data),
                     cfg.port,
-                    load,
+                    loads,
+                    plan,
                     cfg.shutdown_grace_s,
                 ))?;
         }
