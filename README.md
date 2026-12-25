@@ -118,3 +118,25 @@ Follow the [package and acceptance guide](docs/acceptance.md) to build a local a
 cargo build --release --locked --bins
 target/release/acceptance --quick --seconds 5 --out target/checks
 ```
+
+### Compare service functionality one test at a time
+
+Use a trusted local checkout of the reference project with its development
+environment and CLI installed. Run from the Rust repository on Linux, adjusting
+the path to that checkout.
+
+```sh
+cargo build --release --locked --bin memory-aware
+REF=../memory-aware
+"$REF/.venv/bin/python" -B tests/compare_functionality.py "$REF"
+```
+
+The runner executes the reference end-to-end suite and the live metrics case
+first against Python and then against Rust. Both runs use the same simulated
+hardware, fixtures and assertions in separate processes. The Rust run swaps
+the command and worker name. Tests of the harness itself and in-process
+Python internals are excluded. The final table pairs results by test ID.
+Missing, skipped or unsuccessful cases and empty runs return a nonzero exit
+code. Use `--binary PATH` for a custom Rust build. Test durations include
+service startup and simulated delays and should not be used for throughput
+comparisons.
