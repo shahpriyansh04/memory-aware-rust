@@ -24,8 +24,22 @@ else
 fi
 for name in memory-aware acceptance proof gate; do
     if [ -L "$bin/$name" ] || [ -d "$bin/$name" ]; then echo "Unexpected destination" >&2; exit 1; fi
-    if command -v fuser >/dev/null && fuser "$bin/$name" >/dev/null 2>&1; then echo "Stop the service first" >&2; exit 1; fi
-    if command -v lsof >/dev/null && lsof "$bin/$name" >/dev/null 2>&1; then echo "Stop the service first" >&2; exit 1; fi
+    # BSD fuser can exit successfully with no matching process. Only PID
+    # output is evidence of an open executable. Allow short-lived readers.
+    attempts=0
+    while [ -f "$bin/$name" ]; do
+        if command -v lsof >/dev/null; then
+            owners=$(lsof -nP -t "$bin/$name" 2>/dev/null || true)
+        elif command -v fuser >/dev/null; then
+            owners=$(fuser "$bin/$name" 2>/dev/null || true)
+        else
+            break
+        fi
+        case "$owners" in *[0-9]*) ;; *) break;; esac
+        if [ "$attempts" -ge 3 ]; then echo "Stop processes using $name first" >&2; exit 1; fi
+        attempts=$((attempts+1))
+        sleep 1
+    done
 done
 if [ "$action" = remove ]; then
     for name in memory-aware acceptance proof gate; do rm -f -- "$bin/$name"; done
