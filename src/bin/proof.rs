@@ -199,9 +199,9 @@ fn replay(
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let path = args
-        .next()
-        .ok_or("usage: proof MODEL_DIR [all|paired|smoke|uniform|mixed|padding-heavy] [RUNS]")?;
+    let path = args.next().ok_or(
+        "usage: proof MODEL_DIR [all|paired|smoke|uniform|mixed|padding-heavy] [RUNS] [--start N]",
+    )?;
     let mode = args.next().unwrap_or("all".into());
     let runs = args
         .next()
@@ -211,11 +211,24 @@ fn main() -> Result<(), String> {
     if runs == 0 {
         return Err("runs must be positive".into());
     }
+    let first = match args.next().as_deref() {
+        Some("--start") => args
+            .next()
+            .ok_or("missing start index")?
+            .parse::<usize>()
+            .map_err(|e| e.to_string())?,
+        None => 0,
+        _ => return Err("expected --start N".into()),
+    };
+    let end = first.checked_add(runs).ok_or("run index overflow")?;
+    if args.next().is_some() {
+        return Err("unexpected argument".into());
+    }
     if mode == "paired" {
         let t: memory_aware::bench::Trace =
             serde_json::from_str(include_str!("../../bench/paired/trace.json"))
                 .map_err(|e| e.to_string())?;
-        for run in 0..runs {
+        for run in first..end {
             replay(Path::new(&path), "paired", "engine", run, &t.requests)?;
         }
         return Ok(());
@@ -236,7 +249,7 @@ fn main() -> Result<(), String> {
             }
         }
         jobs.sort_by(|a, b| a.at_s.total_cmp(&b.at_s));
-        for run in 0..runs {
+        for run in first..end {
             let mut targets = ["engine", "fifo", "mlx_lm"];
             targets.rotate_left(run % 3);
             for target in targets {

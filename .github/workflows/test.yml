@@ -12,3 +12,19 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --locked --release
       - run: cargo build --release --locked
+      - name: Verify Unix installation and removal
+        if: runner.os != 'Windows'
+        run: |
+          sh packaging/build.sh
+          mkdir -p target/installed-check
+          tar -xzf target/packages/*.tar.gz -C target/installed-check
+          sh target/installed-check/*/check.sh
+      - name: Verify Windows installation and removal
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./packaging/build.ps1
+          $archive = Get-ChildItem target/packages -Filter '*.zip' | Select-Object -First 1
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath target/installed-check
+          $check = Get-ChildItem target/installed-check -Recurse -Filter check.ps1 | Select-Object -First 1
+          & $check.FullName

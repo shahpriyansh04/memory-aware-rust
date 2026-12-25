@@ -184,15 +184,20 @@ pub enum Requirement {
 
 /// Returns None when the row can start alone. Extra budgets are in Config order.
 pub fn check_alone(cfg: &Config, row: &Row) -> Option<Requirement> {
+    idle_cost(cfg, row).err()
+}
+
+/// Return both costs so the same calibrated price can be used for the reserve check.
+fn idle_cost(cfg: &Config, row: &Row) -> Result<(u64, u64), Requirement> {
     let view = View::new(cfg, cfg.baseline, 0).idle();
     let k = cfg.layout().price([row.positions()]).positions;
     let Some(temp) = cfg.temporary_for(1, row.positions(), cfg.chunk) else {
-        return Some(Requirement::Uncalibrated);
+        return Err(Requirement::Uncalibrated);
     };
     if view.score(k, temp).is_some() {
-        return None;
+        return Ok((k, temp));
     }
-    Some(Requirement::Budget {
+    Err(Requirement::Budget {
         primary: view.pool.minimum(cfg.dense(k), temp),
         cells: cfg.cells.map(|_| k),
         extra: cfg
@@ -604,23 +609,33 @@ pub fn decide(
     if pressure == Pressure::Unknown {
         return plan;
     }
-    let mut queue = Vec::new();
+    let mut queue = Vec::with_capacity(ordered.len());
+    let reserve = if cfg.reserve_tokens == 0 {
+        Some((0, 0))
+    } else {
+        cfg.temporary_for(1, cfg.reserve_tokens, cfg.chunk)
+            .map(|peak| (cfg.layout().price([cfg.reserve_tokens]).positions, peak))
+    };
     for row in ordered {
-        let alone = [Group {
-            id: 1,
-            rows: vec![row.clone()],
-            last_step: 0,
-        }];
-        if let Some(required) = check_alone(cfg, &row) {
-            plan.rejected.push(row.id);
-            plan.reasons.insert(row.id, Reason::RejectBudget);
-            if let Requirement::Budget { primary, .. } = required {
-                plan.minimum_budget.push((row.id, primary));
+        let (positions, temporary) = match idle_cost(cfg, &row) {
+            Ok(cost) => cost,
+            Err(required) => {
+                plan.rejected.push(row.id);
+                plan.reasons.insert(row.id, Reason::RejectBudget);
+                if let Requirement::Budget { primary, .. } = required {
+                    plan.minimum_budget.push((row.id, primary));
+                }
+                plan.required.insert(row.id, required);
+                continue;
             }
-            plan.required.insert(row.id, required);
-            continue;
-        }
-        let exclusive = row.class != I && view.idle().score_groups(&alone, true).is_none();
+        };
+        let exclusive = row.class != I
+            && reserve
+                .and_then(|(extra, peak)| {
+                    view.idle()
+                        .score(positions.checked_add(extra)?, temporary.max(peak))
+                })
+                .is_none();
         queue.push((row, exclusive, false));
     }
     let rank = |class| {
@@ -629,26 +644,38 @@ pub fn decide(
             .unwrap()
     };
     queue.sort_by_key(|(r, _, _)| (rank(r.class), r.age()));
-    while pressure != Pressure::Constrained
-        && (pressure != Pressure::Trial || plan.admit.is_empty())
-    {
-        let protected = queue
+    // Refusing a candidate only sets its tried flag. Until admission the
+    // oldest protected row cannot change, even if it was already tried.
+    let oldest = |queue: &[(Row, bool, bool)]| {
+        queue
             .iter()
             .enumerate()
             .filter(|(_, (r, exclusive, _))| !exclusive && r.bypasses >= cfg.protect_after_bypasses)
             .min_by_key(|(_, (r, _, _))| r.age())
-            .map(|(i, _)| i);
-        let Some(mut idx) = protected
-            .filter(|&i| !queue[i].2)
-            .or_else(|| queue.iter().position(|q| !q.2))
-        else {
+            .map(|(i, _)| i)
+    };
+    let mut protected = oldest(&queue);
+    let mut pending = 0;
+    let mut interactive = 0;
+    while pressure != Pressure::Constrained
+        && (pressure != Pressure::Trial || plan.admit.is_empty())
+    {
+        while pending < queue.len() && queue[pending].2 {
+            pending += 1
+        }
+        if pending == queue.len() {
             break;
-        };
-        if groups.is_empty()
-            && queue[idx].1
-            && let Some(i) = queue.iter().position(|q| q.0.class == I && !q.2)
-        {
-            idx = i
+        }
+        let mut idx = protected.filter(|&i| !queue[i].2).unwrap_or(pending);
+        if groups.is_empty() && queue[idx].1 {
+            while interactive < queue.len()
+                && (queue[interactive].0.class != I || queue[interactive].2)
+            {
+                interactive += 1
+            }
+            if interactive < queue.len() {
+                idx = interactive
+            }
         }
         queue[idx].2 = true;
         let row = &queue[idx].0;
@@ -686,6 +713,8 @@ pub fn decide(
                 older.bypasses = older.bypasses.saturating_add(1)
             }
         }
+        // Removal shifts subsequent indices and can protect an older row.
+        protected = oldest(&queue);
     }
     plan.bypasses = queue
         .iter()
