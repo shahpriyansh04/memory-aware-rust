@@ -339,6 +339,13 @@ pub fn command(root: &Path, action: &str, name: &str, backend: Option<&str>) -> 
     }
     Ok(())
 }
+/// Match a configured path to a validated installation without exporting the path.
+pub fn installed_revision(path: &Path, alias: &str, backend: &str) -> Option<String> {
+    let absolute = path.canonicalize().ok()?;
+    let m = resolve(absolute.parent()?, alias, backend).ok()?;
+    (Path::new(&m.path) == absolute).then_some(m.revision)
+}
+
 #[test]
 fn pinned_catalog() {
     assert_eq!(lookup("coder").unwrap().alias, "coder-7b");

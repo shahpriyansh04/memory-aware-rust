@@ -139,6 +139,9 @@ impl Service {
                 keys,
             }
         };
+        if !distinct(&server.admin, &server.keys) {
+            return Err("operator and all three client credentials must be distinct".into());
+        }
         for _ in 0..300 {
             if let Some(child) = server.sandbox.as_mut().and_then(|s| s.child.as_mut())
                 && child.try_wait()?.is_some()
@@ -169,19 +172,42 @@ impl Service {
             .bytes()?;
         Ok(serde_json::from_slice(&data)?)
     }
+    pub fn qualified(&self, reference: bool) -> Result<bool> {
+        let report = self.status()?;
+        let selected = if report["model"] == self.model {
+            &report
+        } else {
+            let Some(v) = report["workers"]
+                .as_array()
+                .and_then(|a| a.iter().find(|v| v["model"] == self.model))
+            else {
+                return Ok(false);
+            };
+            v
+        };
+        Ok(qualified_model(&self.model, selected, reference))
+    }
     fn send(&self, index: usize, stream: bool) -> Result<u64> {
+        self.request(index, stream, None)
+    }
+    fn request(&self, index: usize, stream: bool, id: Option<&str>) -> Result<u64> {
         let body = json!({"model":self.model,"max_tokens":([8,32,64][index]),"temperature":0.0,
             "messages":[{"role":"user","content":"Explain the tradeoffs of caching. ".repeat([1,8,64][index])}],
             "stream":stream});
-        let text = self
+        let request = self
             .client
             .post(format!("{}/v1/chat/completions", self.base))
             .bearer_auth(&self.keys[index])
             .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()?
-            .error_for_status()?
-            .text()?;
+            .body(body.to_string());
+        let text = if let Some(id) = id {
+            request.header("x-request-id", id)
+        } else {
+            request
+        }
+        .send()?
+        .error_for_status()?
+        .text()?;
         if stream {
             let mut n = 0;
             let mut done = false;
@@ -262,13 +288,36 @@ impl Service {
         {
             return Err("model not advertised".into());
         }
-        let rejected = self
-            .client
-            .get(format!("{}/api/status", self.base))
-            .bearer_auth(&self.keys[1])
-            .send()?;
-        if rejected.status().as_u16() != 403 {
-            return Err("client has operator access".into());
+        for (owner, key) in self.keys.iter().enumerate() {
+            if self
+                .client
+                .get(format!("{}/api/status", self.base))
+                .bearer_auth(key)
+                .send()?
+                .status()
+                .as_u16()
+                != 403
+            {
+                return Err("client has operator access".into());
+            }
+            let id = format!("check-{:032x}", rand::random::<u128>());
+            self.request(owner, false, Some(&id))?;
+            for (index, other) in self.keys.iter().enumerate() {
+                let result = self
+                    .client
+                    .get(format!("{}/api/requests/{id}", self.base))
+                    .bearer_auth(other)
+                    .send()?;
+                if owner == index {
+                    let record: Value =
+                        serde_json::from_slice(&result.error_for_status()?.bytes()?)?;
+                    if record["service_class"] != ["interactive", "normal", "background"][owner] {
+                        return Err("incorrect client class".into());
+                    }
+                } else if result.status().as_u16() != 404 {
+                    return Err("request ownership check failed".into());
+                }
+            }
         }
         self.mixed()?;
         Ok(
@@ -400,4 +449,35 @@ fn requires_empty_ledger_and_observed_pool_bytes() {
     s["pools"][0]["budget"] = json!(8);
     assert!(memory(&s).is_err());
     assert!(!idle(&json!({})));
+}
+fn distinct(admin: &str, keys: &[String; 3]) -> bool {
+    std::iter::once(admin)
+        .chain(keys.iter().map(String::as_str))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        == 4
+}
+fn qualified_model(alias: &str, report: &Value, reference: bool) -> bool {
+    let Ok(entry) = memory_aware::catalog::lookup(alias) else {
+        return false;
+    };
+    let Some(backend) = report["backend"].as_str() else {
+        return false;
+    };
+    (!reference || (entry.alias == "coder-7b" && backend == "mlx"))
+        && entry
+            .artifacts
+            .get(backend)
+            .is_some_and(|a| report["installed_revision"] == a.revision)
+}
+#[test]
+fn evidence_needs_independent_clients_and_pinned_models() {
+    assert!(!distinct("root", &["a".into(), "b".into(), "a".into()]));
+    assert!(!distinct("root", &["a".into(), "b".into(), "root".into()]));
+    let mut report = json!({"backend":"mlx","installed_revision":"local"});
+    assert!(!qualified_model("fake-again", &report, false));
+    assert!(!qualified_model("coder-7b", &report, true));
+    report["installed_revision"] =
+        json!(memory_aware::catalog::lookup("coder-7b").unwrap().artifacts["mlx"].revision);
+    assert!(qualified_model("coder-7b", &report, true));
 }

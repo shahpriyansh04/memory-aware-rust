@@ -216,6 +216,8 @@ pub fn run() -> io::Result<()> {
         "unified"
     };
     let layout = if cells.is_some() { "cells" } else { "dense" };
+    let installed_revision =
+        crate::catalog::installed_revision(model.path.as_ref(), &model.alias, &model.backend);
     let mut engine = Engine::new(device, cfg);
     engine.context = context;
     assert!(engine.set_victim_order(victim_order));
@@ -559,7 +561,7 @@ pub fn run() -> io::Result<()> {
                         emit(Status {
                             call_id,
                             report: json!({
-                            "state":state,"state_reason":"","model":model.alias,"generation":generation,
+                            "state":state,"state_reason":"","model":model.alias,"backend":model.backend,"installed_revision":installed_revision,"generation":generation,
                             "pressure":pressure,"pressure_source":source,"missing_sensors":missing,
                             "requests":requests,"groups":groups,
                             "pools":pools

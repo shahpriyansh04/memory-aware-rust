@@ -40,7 +40,7 @@ acceptance --full --parts g4_load --out target/load
 
 The first command runs a five-second endurance trial, scheduling checks and a service with temporary keys and a separate home directory. With no duration override, quick mode uses 60 seconds. The load phase measures 300 decisions in quick mode and 6,000 in full mode. The runner checks at least 64 active rows and 1,000 queued requests before each timed tick. Dense and cell layouts alternate across engines. Timing includes the fake backend step and provides an upper bound on scheduling latency. The reported p99 is the smallest time covering at least 99% of samples. The decision threshold is 5 ms. Serialization, first ticks and budget previews are reported separately.
 
-`report.json` and `report.md` are rewritten after each selected part. The named subdirectory for each fingerprint contains the evidence. A change of build, revision, machine or settings gives a new fingerprint. Rerun the same command to reuse completed results. Use `--again NAME` to repeat a failure. Incomplete jobs and unqualified checks are retried. The service check reevaluates the client record on each invocation. Only complete three-system proof rounds are reused, and interrupted endurance runs start from zero. Results from the current invocation determine the exit code. A zero exit means no attempted check failed. Review `not_tested` separately.
+`report.json` and `report.md` are rewritten after each selected part. The named subdirectory for each fingerprint contains the evidence. A change of build, revision, machine or settings gives a new fingerprint. Rerun the same command to reuse completed results. Use `--again NAME` to repeat a failure. Incomplete jobs and unqualified checks are retried. Checks against an external service always run again. The service check reevaluates the client record on each invocation. Only complete three-system proof rounds are reused, and interrupted endurance runs start from zero. Results from the current invocation determine the exit code. A zero exit means no attempted check failed. Review `not_tested` separately.
 
 ### Real service and hardware evidence
 
@@ -51,7 +51,7 @@ acceptance --full --port 9000 --model coder-7b --parts g2_service memory g3_plat
 acceptance --quick --parts g1_proof --model-dir "$MLX_MODEL" --out target/proof-smoke
 ```
 
-Only use `--reference` when the 16 GB M4 MacBook Air is on external power, using Metal and the default 7B model at the pinned revision. Verify the same machine conditions before resuming. Stop other heavy workloads. The runner checks hardware identifiers. Model identity, power mode and real client usage require operator confirmation.
+Only use `--reference` when the 16 GB M4 MacBook Air is on external power, using Metal and the default 7B model at the pinned revision. Verify the same machine conditions before resuming. Stop other heavy workloads. The runner checks hardware identifiers. The runner requires the installed catalog revision for each qualifying model and checks request ownership across distinct client keys. Confirm power mode and real client usage separately.
 
 ```sh
 acceptance --full --reference --model-dir "$MLX_MODEL" --port 9000 --model coder-7b --out target/reference

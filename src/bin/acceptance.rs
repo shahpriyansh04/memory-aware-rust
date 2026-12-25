@@ -178,7 +178,10 @@ fn proof(opts: &Options, path: &Path, reference: bool) -> Result<Value> {
     let Some(model) = &opts.dir else {
         return Ok(missing("Provide a local MLX model directory."));
     };
-    if !opts.quick && !reference {
+    if !opts.quick
+        && (!reference
+            || memory_aware::catalog::installed_revision(model, "coder-7b", "mlx").is_none())
+    {
         return Ok(missing(
             "G1 requires a confirmed reference Mac, model and power conditions.",
         ));
@@ -313,7 +316,8 @@ fn evaluate(
                 *service = Some(service::Service::open(opts)?);
             }
             let server = service.as_ref().unwrap();
-            let real = opts.port.is_some() && opts.model != "fake" && !opts.quick;
+            let real =
+                opts.port.is_some() && !opts.quick && server.qualified(part != "g3_platforms")?;
             match part {
                 "g2_service" => {
                     let mut metrics = server.smoke()?;
@@ -467,7 +471,8 @@ fn main() -> Result<()> {
         }
         let file = root.join(format!("{part}.json"));
         let folder = root.join(part);
-        let repeat = opts.again.iter().any(|v| v == part);
+        let repeat = opts.again.iter().any(|v| v == part)
+            || (opts.port.is_some() && !matches!(part, "correctness" | "g1_proof" | "g4_load"));
         if repeat && folder.exists() {
             fs::rename(
                 &folder,
