@@ -14,6 +14,34 @@ The scheduler, memory model, engine, replay runner, worker protocol and supervis
 
 Generation tests use a tiny untrained model. The four-request test includes queueing. The single-generation test isolates warm backend calls. Both exclude startup and the gateway. A production speedup remains unproven. The [reference benchmark](docs/adr/0010-g1-decision.md) needs an M4 MacBook Air with 16 GB of memory and the default 7B model.
 
+## Tech stack and why
+
+```mermaid
+flowchart LR
+  C[Client] --> H[HTTP server: axum]
+  H --> S[Scheduler and memory model]
+  S --> V[Supervisor]
+  V -->|messages| W[Worker process]
+  W --> M[MLX-LM or llama.cpp]
+```
+
+| Technology | What it does here | Why it fits |
+|---|---|---|
+| **Rust** | Scheduler, memory model, server, supervisor | The scheduler prices many possible groups before it admits a row. Rust makes that cheap, and has no garbage collector to pause it or blur memory measurements |
+| **tokio, axum** | HTTP server, streaming and cancellation | Many clients wait on one model. Async tasks hold each open stream without a thread of its own |
+| **Separate worker process** | Runs the model | A crash or memory failure in the model library ends the worker, not the server, which can then restart it |
+| **MLX-LM** | Generation on Apple silicon | Built for memory shared by CPU and GPU, which is the case this project targets |
+| **llama.cpp** | Generation from GGUF files | Covers machines without Apple silicon and a common model format |
+| **Python, only in the adapters** | Calls the two model libraries | Reuses tested model code. Everything that decides what runs next stays in Rust and works without Python |
+| **OpenAI-style endpoints** | Public API | Existing clients can connect by changing the address |
+| **Simulated clock and fake backend** | Replay and tests | Scheduling decisions can be repeated without a model, and compared with first-in-first-out on the same arrivals |
+
+### Decisions worth explaining
+
+- **Reserve before running.** A row is admitted only if the peak size of its cache fits the budget. Admitting first and hoping can run out of memory halfway through a reply.
+- **Group only when it pays.** Rows in a group share work, but short rows are padded to match long ones. Each new row is priced both ways.
+- **Keep room for interactive requests.** Otherwise a few long jobs could fill the memory and block every short question.
+
 ## Build and run
 
 Use current stable Rust and Cargo. From the checkout root run
