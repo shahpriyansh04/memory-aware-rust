@@ -2,6 +2,8 @@
 
 Run short interactive requests alongside longer jobs while limiting the memory reserved for their key/value caches. The scheduler prices a new row both as a member of an existing group and as a separate group. It reserves capacity for interactive work and rotates service across three classes.
 
+`Rust` `Tokio` `MLX` `llama.cpp`
+
 The scheduler, memory model, engine, replay runner, worker protocol and supervisor run in Rust. Real generation uses [MLX-LM](src/mlx.rs) or the [llama.cpp CPU adapter](src/llama.rs). Both adapters require a Python runtime. The fake backend runs without a model or Python.
 
 ## Results so far
