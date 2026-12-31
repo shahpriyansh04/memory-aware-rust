@@ -26,7 +26,7 @@ Reference revision `8ec59eddf25d4324756d9641ef9539ab88e1f149`. This review cover
 | 20 Several workers | Weighted memory shares, serialized loading, per-model routing and independent restart | Separate GPU and host sharing have simulated coverage only. |
 | 21 Live controls | Operator page and endpoints for class changes, versioned pause and resume, budget preview and apply | Live changes support a unified pool. Worker restarts preserve the applied budget. A full restart reads the settings file. |
 | 22 Observability | Operator-only metrics, limited label sets and diagnostic exports | Tests cover known privacy markers and label growth. |
-| 23 Load and endurance | Simulated decision timing and a configurable service endurance runner | The 24-hour run and reference-machine G4 measurements remain open. |
+| 23 Load and endurance | Decision times on the load of the reference, and its service endurance test with the Rust service | The 8-hour run and G4 measurements on the reference machine remain open. |
 | 24 Packaging | Per-user archives, installation, upgrade checks and removal | Real inference requires separately installed runtime libraries and model weights. Signing requires publisher credentials. |
 | 25 Acceptance | The [final tests of the reference](final-tests.md), and the older [acceptance runner](acceptance.md) | Hardware qualification and independent first-use trials remain open. |
 
