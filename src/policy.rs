@@ -19,7 +19,24 @@ pub enum Pressure {
     Constrained,
     Critical,
     Unknown,
+    /// Memory has recovered. One request may start before all others.
     Trial,
+    /// One request may start because the wait was long, though memory has not fully recovered.
+    #[serde(rename = "constrained_trial")]
+    ConstrainedTrial,
+}
+impl Pressure {
+    pub fn is_trial(self) -> bool {
+        matches!(self, Self::Trial | Self::ConstrainedTrial)
+    }
+    /// What the service reports. A trial is a rule for admissions, not a level.
+    pub fn level(self) -> Self {
+        match self {
+            Self::Trial => Self::Normal,
+            Self::ConstrainedTrial => Self::Constrained,
+            level => level,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
@@ -29,6 +46,9 @@ pub struct Row {
     pub reply: u64,
     pub arrival_ms: u64,
     pub bypasses: u64,
+    /// Position in the order of admission. Zero while the request waits.
+    #[serde(default)]
+    pub admitted: u64,
 }
 impl Row {
     fn age(&self) -> (u64, u64) {
@@ -43,6 +63,9 @@ pub struct Group {
     pub id: u64,
     pub rows: Vec<Row>,
     pub last_step: u64,
+    /// Keeps its reservation, but takes no new rows and no turns.
+    #[serde(default)]
+    pub paused: bool,
 }
 impl Group {
     fn class(&self) -> Class {
@@ -240,15 +263,15 @@ impl Recovery {
                 since: now,
                 ..Default::default()
             };
-        } else if self.level == Trial {
-            if trial_admitted {
-                self.level = Normal
-            }
-        } else if self.level != Normal {
+        } else if self.level.is_trial() && trial_admitted {
+            self.level = Normal
+        } else if !matches!(self.level, Normal | Trial) {
             if matches!(self.level, Critical | Unknown) {
                 self.since = now;
             }
-            self.level = Constrained;
+            if self.level != ConstrainedTrial {
+                self.level = Constrained;
+            }
             if available.unwrap_or_default() < 20 {
                 self.healthy = 0;
                 self.last = None
@@ -256,8 +279,10 @@ impl Recovery {
                 self.healthy += 1;
                 self.last = Some(now)
             }
-            if self.healthy >= 5 || now.saturating_sub(self.since) >= 60000 {
+            if self.healthy >= 5 {
                 self.level = Trial
+            } else if now.saturating_sub(self.since) >= 60000 {
+                self.level = ConstrainedTrial
             }
         }
         self.level
@@ -487,9 +512,10 @@ fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Result<
                 trial.push(Group {
                     id: new_id,
                     last_step: 0,
+                    paused: false,
                     rows: vec![],
                 });
-            } else if groups[index].class() != row.class {
+            } else if groups[index].class() != row.class || groups[index].paused {
                 return None;
             }
             trial[index].rows.push(row.clone());
@@ -546,7 +572,7 @@ fn victim(cfg: &Config, groups: &[Group]) -> Option<u64> {
                     .layout()
                     .price(g.rows.iter().filter(|r| r.id != row.id).map(Row::positions))
                     .positions;
-                (row.class, cfg.cost(g) - remaining, row.age())
+                (row.class, cfg.cost(g) - remaining, (row.admitted, row.id))
             })
         })
         .max()
@@ -602,7 +628,7 @@ pub(crate) fn decide_with_deadline(
     let cursor = cursor % CYCLE.len();
     let small = cfg.chunk.min(cfg.constrained_chunk);
     let mut view = View::new(cfg, used, live);
-    if pressure == Pressure::Constrained {
+    if pressure.level() == Pressure::Constrained {
         view.chunk = small
     }
     let mut plan = Decision {
@@ -687,9 +713,7 @@ pub(crate) fn decide_with_deadline(
     let mut protected = oldest(&queue);
     let mut pending = 0;
     let mut interactive = 0;
-    while pressure != Pressure::Constrained
-        && (pressure != Pressure::Trial || plan.admit.is_empty())
-    {
+    while pressure != Pressure::Constrained && (!pressure.is_trial() || plan.admit.is_empty()) {
         while pending < queue.len() && queue[pending].2 {
             pending += 1
         }
@@ -751,23 +775,25 @@ pub(crate) fn decide_with_deadline(
         .filter(|q| q.0.bypasses != 0)
         .map(|q| (q.0.id, q.0.bypasses))
         .collect();
-    if view.score_groups(&groups, false).is_none() {
-        view.chunk = small;
-        if view.score_groups(&groups, false).is_none() {
-            return plan;
-        }
-        plan.chunk = small;
-    }
+    // One group that does not fit must not hold back another that does.
+    let held = groups
+        .iter()
+        .try_fold(0u64, |sum, g| sum.checked_add(cfg.cost(g)));
+    let step_fits = |g: &Group, chunk| {
+        held.zip(cfg.lifetime(std::slice::from_ref(g), chunk))
+            .is_some_and(|(k, t)| view.score(k, t).is_some())
+    };
+    groups.retain(|g| !g.paused);
+    groups.sort_by_key(|g| (g.last_step, g.id));
     for offset in 0..CYCLE.len() {
         let turn = (cursor + offset) % CYCLE.len();
-        if let Some(g) = groups
-            .iter()
-            .filter(|g| g.class() == CYCLE[turn])
-            .min_by_key(|g| (g.last_step, g.id))
-        {
-            plan.next = Some(g.id);
-            plan.cursor = (turn + 1) % CYCLE.len();
-            break;
+        for g in groups.iter().filter(|g| g.class() == CYCLE[turn]) {
+            if let Some(chunk) = [view.chunk, small].into_iter().find(|&c| step_fits(g, c)) {
+                plan.next = Some(g.id);
+                plan.chunk = chunk;
+                plan.cursor = (turn + 1) % CYCLE.len();
+                return plan;
+            }
         }
     }
     plan
@@ -784,6 +810,7 @@ mod tests {
             reply: 0,
             arrival_ms: 0,
             bypasses: 0,
+            admitted: 0,
         }
     }
     fn group(row: Row) -> Group {
@@ -791,10 +818,60 @@ mod tests {
             id: row.id,
             rows: vec![row],
             last_step: 0,
+            paused: false,
         }
     }
     fn run(cfg: &Config, groups: &[Group], waiting: &[Row]) -> Decision {
         decide(cfg, groups, waiting, 0, Pressure::Normal, 0, 0, 0)
+    }
+    #[test]
+    fn a_group_that_does_not_fit_does_not_stop_the_others() {
+        let shape = |rows, positions| {
+            [
+                Kind::Prefill,
+                Kind::Decode,
+                Kind::Join,
+                Kind::Remove,
+                Kind::Transition,
+            ]
+            .map(|kind| Shape {
+                kind,
+                rows,
+                chunk: 256,
+                positions,
+            })
+        };
+        let table = shape(1, 1024).map(|s| (s, 300 * MIB)).into_iter();
+        let table = table.chain(shape(1, 8192).map(|s| (s, 3000 * MIB)));
+        let cfg = Config {
+            budget: 4096 * MIB,
+            calibration: Some(Calibration(table.collect())),
+            ..Default::default()
+        };
+        let (large, small) = (group(row(1, I, 8000)), group(row(2, N, 1000)));
+        let plan = run(&cfg, &[large.clone(), small.clone()], &[]);
+        assert_eq!((plan.next, plan.cursor), (Some(2), 2));
+        assert_eq!(run(&cfg, &[large], &[]).next, None);
+    }
+    #[test]
+    fn paused_groups_take_no_rows_and_no_turns() {
+        let cfg = Config::default();
+        let mut stopped = group(row(1, I, 500));
+        stopped.paused = true;
+        let other = group(row(2, N, 500));
+        let plan = run(&cfg, &[stopped.clone(), other], &[row(3, I, 500)]);
+        assert_eq!(plan.admit, [(3, 3)]);
+        assert_eq!(plan.next, Some(3));
+        assert_eq!(run(&cfg, &[stopped], &[]).next, None);
+    }
+    #[test]
+    fn the_victim_is_the_last_one_admitted() {
+        let cfg = Config::default();
+        let mut early = row(1, B, 500);
+        (early.arrival_ms, early.admitted) = (9, 1);
+        let mut late = row(2, B, 500);
+        (late.arrival_ms, late.admitted) = (3, 2);
+        assert_eq!(victim(&cfg, &[group(early), group(late)]), Some(2));
     }
     #[test]
     fn fcfs_ties_and_padding_boundary() {
@@ -874,7 +951,12 @@ mod tests {
         }
         assert_eq!(sample(1250, 20), Pressure::Trial);
         assert_eq!(sample(1300, 12), Pressure::Constrained);
-        assert_eq!(sample(61300, 16), Pressure::Trial);
+        assert_eq!(sample(61300, 16), Pressure::ConstrainedTrial);
+        for t in 1..=4 {
+            assert_eq!(sample(61300 + t * 250, 20), Pressure::ConstrainedTrial)
+        }
+        assert_eq!(sample(62550, 20), Pressure::Trial);
+        assert_eq!(Pressure::Trial.level(), Pressure::Normal);
     }
     #[test]
     fn reject_if_any_pool_too_small() {
@@ -920,6 +1002,7 @@ mod tests {
                         id: g,
                         rows: Vec::new(),
                         last_step: 0,
+                        paused: false,
                     })
                 }
                 groups[g as usize - 1].rows.push(r);

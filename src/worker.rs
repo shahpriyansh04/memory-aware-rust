@@ -227,7 +227,7 @@ pub fn run() -> io::Result<()> {
     })?;
     emit(state("ready", ""))?;
     let start = Instant::now();
-    let mut heartbeat = None;
+    let mut reading = None;
     let mut recovery = crate::policy::Recovery::default();
     let mut trial = false;
     let mut missing = vec![];
@@ -245,8 +245,8 @@ pub fn run() -> io::Result<()> {
     let mut deadline = None;
     let mut mac = platform::Native::default();
 
+    // Tests write a pressure level there. With a real model, everything else is still measured.
     let simulation = std::env::var_os("ENGINE_FAKE_ROOT")
-        .filter(|_| real.is_none())
         .map(|root| std::path::PathBuf::from(root).join("pressure"));
     let delay = std::env::var("ENGINE_FAKE_STEP_S")
         .ok()
@@ -257,23 +257,33 @@ pub fn run() -> io::Result<()> {
     let block = engine.layout();
     loop {
         let now = start.elapsed().as_millis() as u64;
-        if heartbeat.is_none_or(|t| now >= t + 500) {
-            heartbeat = Some(now);
+        // Only one trial may start before memory is read again.
+        if trial || reading.is_none_or(|t| now >= t + 250) {
+            reading = Some(now);
             if real.is_some() || simulation.is_some() {
-                let r = if let Some(path) = &simulation {
-                    let level = match std::fs::read_to_string(path).unwrap_or_default().trim() {
-                        "normal" => Some(Level::Normal),
-                        "warning" => Some(Level::Warning),
-                        "critical" => Some(Level::Critical),
-                        _ => None,
-                    };
+                let word = simulation
+                    .as_ref()
+                    .map(|path| std::fs::read_to_string(path).unwrap_or_default());
+                let level = match word.as_deref().map(str::trim) {
+                    Some("normal") => Some(Level::Normal),
+                    Some("warning") => Some(Level::Warning),
+                    Some("critical") => Some(Level::Critical),
+                    _ => None,
+                };
+                let r = if real.is_some() {
+                    let mut measured = mac.sample();
+                    if let Some(level) = level.filter(|l| *l != Level::Normal) {
+                        measured.signal = Some((mac.now_ms(), level));
+                    } else if word.is_some_and(|w| w.trim() == "stop") {
+                        measured.signal = None;
+                    }
+                    measured
+                } else {
                     platform::Reading {
                         footprint: None,
                         available: Some(12u64 << 30),
                         signal: level.map(|l| (mac.now_ms(), l)),
                     }
-                } else {
-                    mac.sample()
                 };
                 let native = match r.level(mac.now_ms()) {
                     Level::Warning => Pressure::Constrained,
@@ -308,9 +318,9 @@ pub fn run() -> io::Result<()> {
                 if let Some((t, Level::Critical)) = r.signal {
                     engine.native_signal(now.saturating_sub(mac.now_ms().saturating_sub(t)));
                 }
-                if engine.pressure != previous && deadline.is_none() {
+                if engine.pressure.level() != previous.level() && deadline.is_none() {
                     emit(state(
-                        match engine.pressure {
+                        match engine.pressure.level() {
                             Pressure::Normal => "ready",
                             Pressure::Critical => "critical",
                             _ => "constrained",
@@ -319,14 +329,18 @@ pub fn run() -> io::Result<()> {
                     ))?;
                 }
                 trial = false;
-                if matches!(engine.pressure, Pressure::Constrained | Pressure::Critical)
-                    && let Some(model) = &real
+                if matches!(
+                    engine.pressure.level(),
+                    Pressure::Constrained | Pressure::Critical
+                ) && let Some(model) = &real
                 {
-                    model
-                        .lock()
-                        .unwrap()
-                        .release_unused()
-                        .map_err(io::Error::other)?;
+                    let mut model = model.lock().unwrap();
+                    let reusable = model.measurements()[2] > 0;
+                    model.release_unused().map_err(io::Error::other)?;
+                    let critical = Pressure::Critical;
+                    if reusable && engine.pressure == critical && previous != critical {
+                        engine.relieved(now);
+                    }
                 }
             }
         }
@@ -542,17 +556,13 @@ pub fn run() -> io::Result<()> {
                         let state = if deadline.is_some() {
                             "draining"
                         } else {
-                            match engine.pressure {
+                            match engine.pressure.level() {
                                 Pressure::Critical => "critical",
                                 Pressure::Normal => "ready",
                                 _ => "constrained",
                             }
                         };
-                        let pressure = if engine.pressure == Pressure::Trial {
-                            Pressure::Constrained
-                        } else {
-                            engine.pressure
-                        };
+                        let pressure = engine.pressure.level();
                         let source = if !platform::estimated_pressure()
                             && real.is_some()
                             && missing.is_empty()
@@ -615,7 +625,7 @@ pub fn run() -> io::Result<()> {
                         .filter(|r| r.starts_with("wait_")),
                 })?,
                 "admitted" => {
-                    trial |= engine.pressure == Pressure::Trial;
+                    trial |= engine.pressure.is_trial();
                     let joined = engine.reason(e.id) == Some(crate::policy::Reason::AdmittedJoin);
                     emit(Admitted {
                         request_id,

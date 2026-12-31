@@ -30,6 +30,8 @@ Place the executable directory on PATH or use absolute executable paths. Run `me
 
 ## Acceptance runner
 
+Use the [final tests](final-tests.md) for gate results that can be compared with the Python project. The older runner below has its own traces and limits: another mixed trace, a pause of 120 seconds and 24 hours of endurance.
+
 From source run `cargo build --release --locked --bins` and put `target/release` on PATH. Run these commands from the same checkout to tie evidence to a revision.
 
 ```sh

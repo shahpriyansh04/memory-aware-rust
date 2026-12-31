@@ -17,7 +17,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         s => s.parse::<u64>(),
     };
     let fifo = args.iter().any(|a| a == "--fifo");
-    let usage = "usage: memory-aware catalog | list | pull ALIAS | remove ALIAS | key | doctor | calibrate ALIAS | serve ALIAS [--port PORT] [--budget MiB] [--config FILE] | version | worker | trace NAME [SEED] | bench NAME [SEED] [--fifo] | replay FILE [--fifo]";
+    let usage = "usage: memory-aware catalog | list | pull ALIAS | remove ALIAS | key | doctor | calibrate ALIAS [--fresh] | serve ALIAS [--port PORT] [--budget MiB] [--config FILE] | version | worker | trace NAME [SEED] | bench NAME [SEED] [--fifo] | replay FILE [--fifo]";
     match arg(0) {
         "version" if COMMANDS.contains(&"version") => println!("{}", env!("CARGO_PKG_VERSION")),
         "worker" => worker::run()?,
@@ -279,25 +279,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let [model] = models.as_slice() else {
                     return Err("Choose one model to calibrate".into());
                 };
-                let (positions, rows) = if explicit {
-                    (arg(4).parse()?, arg(5).parse()?)
-                } else {
-                    (
+                let chunk = cfg.limits["chunk_tokens"].as_u64().unwrap_or(256);
+                let given = if explicit && !arg(4).is_empty() && !arg(4).starts_with("--") {
+                    Some((arg(4).parse()?, arg(5).parse()?))
+                } else if option("--positions").is_some() || option("--rows").is_some() {
+                    Some((
                         option("--positions").unwrap_or("2048").parse()?,
                         option("--rows").unwrap_or("4").parse()?,
-                    )
+                    ))
+                } else {
+                    None
                 };
-                println!(
-                    "{}",
-                    calibration::measure_with_budget(
-                        model,
-                        positions,
-                        rows,
-                        cfg.limits["chunk_tokens"].as_u64().unwrap_or(256),
-                        budget
-                    )?
-                    .display()
-                );
+                if args.iter().any(|a| a == "--fresh") {
+                    match std::fs::remove_file(calibration::path(model)?) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                        _ => (),
+                    }
+                }
+                let file = if let Some((positions, rows)) = given {
+                    calibration::measure_with_budget(model, positions, rows, chunk, budget)?
+                } else {
+                    let limit = |key: &str, default| cfg.limits[key].as_u64().unwrap_or(default);
+                    let reserve =
+                        limit("reserve_prompt_tokens", 2048) + limit("reserve_output_tokens", 512);
+                    let rows = limit("max_active", 8) as usize;
+                    calibration::measure_service(model, rows, reserve, chunk, budget)?
+                };
+                println!("{}", file.display());
                 return Ok(());
             }
             let mut limits = cfg.limits;

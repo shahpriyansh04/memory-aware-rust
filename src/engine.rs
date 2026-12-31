@@ -142,6 +142,10 @@ struct Relief {
     order: u8,
     started: Option<u64>,
     last_victim: Option<u64>,
+    /// When unused buffers were given back because pressure turned critical.
+    freed: Option<u64>,
+    /// The reading at which running rows first had no step that fits.
+    stalled: Option<u64>,
     sample: Option<u64>,
     native: Option<u64>,
     available: Option<u8>,
@@ -151,6 +155,7 @@ impl Relief {
     fn reset(&mut self) {
         self.started = None;
         self.last_victim = None;
+        self.freed = None;
         self.allocation_failed = false;
     }
     fn permitted(&mut self, now: u64, over_budget: bool) -> bool {
@@ -162,14 +167,15 @@ impl Relief {
             self.sample.is_some_and(|at| at > t)
                 && (self.available.is_some_and(|a| a < 8) || self.native.is_none_or(|at| at > t))
         };
-        if let Some(t) = self.last_victim {
-            if !self.allocation_failed
-                && (now.saturating_sub(t) < 250
-                    || (!fresh_since(t) && now.saturating_sub(t) < 2000))
-            {
-                return false;
-            }
-        } else if self.order > 0
+        // Memory was just given back, so an older reading no longer justifies a victim.
+        if let Some(t) = self.last_victim.max(self.freed)
+            && !self.allocation_failed
+            && (now.saturating_sub(t) < 250 || (!fresh_since(t) && now.saturating_sub(t) < 2000))
+        {
+            return false;
+        }
+        if self.last_victim.is_none()
+            && self.order > 0
             && !urgent
             && (now.saturating_sub(start) < u64::from(self.order) * 500 || !fresh_since(start))
         {
@@ -193,7 +199,7 @@ pub struct Engine<B> {
     turn: u64,
     jobs: HashMap<u64, Job>,
     notifications: Vec<Event>,
-    paused: std::collections::HashSet<u64>,
+    admissions: u64,
     ledger: crate::memory::Ledger,
     reservations: HashMap<u64, crate::memory::Reservation>,
     reasons: BTreeMap<u64, policy::Reason>,
@@ -214,7 +220,7 @@ impl<B: Backend> Engine<B> {
             turn: 0,
             jobs: HashMap::new(),
             notifications: vec![],
-            paused: Default::default(),
+            admissions: 0,
             ledger: Default::default(),
             reservations: Default::default(),
             reasons: Default::default(),
@@ -232,7 +238,7 @@ impl<B: Backend> Engine<B> {
         self.jobs.get(&id).map(|j| j.client.as_str())
     }
     pub fn paused(&self, g: u64) -> bool {
-        self.paused.contains(&g)
+        self.groups.iter().any(|x| x.id == g && x.paused)
     }
     pub fn layout(&self) -> crate::memory::Layout {
         self.cfg.layout()
@@ -259,6 +265,24 @@ impl<B: Backend> Engine<B> {
             self.relief.reset();
         }
         self.relief.allocation_failed |= allocation_failed;
+    }
+    /// Unused buffers were given back. The next reading shows whether that was enough.
+    pub fn relieved(&mut self, now: u64) {
+        self.relief.freed = Some(now)
+    }
+    /// Running rows wait but no step fits. If the next reading finds the same, treat it as a
+    /// failed allocation, so that a victim makes room. Otherwise they would wait forever.
+    fn check_stall(&mut self, stuck: bool) {
+        let sample = self.relief.sample;
+        if !stuck {
+            self.relief.stalled = None;
+        } else if self.relief.stalled.is_none() {
+            self.relief.stalled = sample;
+        } else if sample > self.relief.stalled {
+            self.relief.stalled = None;
+            self.relief.allocation_failed = true;
+            self.pressure = Pressure::Critical;
+        }
     }
     pub fn native_signal(&mut self, at: u64) {
         self.relief.native = Some(at)
@@ -320,15 +344,8 @@ impl<B: Backend> Engine<B> {
         true
     }
     pub fn pause_group(&mut self, group: u64, paused: bool) -> bool {
-        if !self.groups.iter().any(|g| g.id == group) {
-            return false;
-        }
-        if paused {
-            self.paused.insert(group);
-        } else {
-            self.paused.remove(&group);
-        }
-        true
+        let found = self.groups.iter_mut().find(|g| g.id == group);
+        found.map(|g| g.paused = paused).is_some()
     }
     pub fn reserved_positions(&self) -> u64 {
         self.ledger.reserved(crate::memory::Layout {
@@ -415,6 +432,7 @@ impl<B: Backend> Engine<B> {
             reply,
             arrival_ms: now_ms,
             bypasses: 0,
+            admitted: 0,
         });
         self.emit(id, "queued");
         Ok(())
@@ -448,9 +466,6 @@ impl<B: Backend> Engine<B> {
                 group.rows.retain(|r| r.id != id);
                 !group.rows.is_empty()
             });
-            if !self.groups.iter().any(|x| x.id == g) {
-                self.paused.remove(&g);
-            }
         } else {
             self.waiting.retain(|r| r.id != id)
         }
@@ -478,7 +493,9 @@ impl<B: Backend> Engine<B> {
         let Some(i) = self.waiting.iter().position(|r| r.id == id) else {
             return;
         };
-        let row = self.waiting.remove(i);
+        let mut row = self.waiting.remove(i);
+        self.admissions += 1;
+        row.admitted = self.admissions;
         let job = self.jobs.get_mut(&id).unwrap();
         let reservation = self
             .ledger
@@ -497,6 +514,7 @@ impl<B: Backend> Engine<B> {
                 id: g,
                 rows: vec![row],
                 last_step: 0,
+                paused: false,
             })
         }
         self.emit(id, "admitted")
@@ -543,7 +561,7 @@ impl<B: Backend> Engine<B> {
         }
         let next = if self.fifo {
             self.fill_fifo();
-            self.groups.first().map(|g| g.id)
+            self.groups.iter().find(|g| !g.paused).map(|g| g.id)
         } else {
             for (id, n) in d.bypasses {
                 if let Some(row) = self.waiting.iter_mut().find(|r| r.id == id) {
@@ -551,27 +569,13 @@ impl<B: Backend> Engine<B> {
                 }
             }
             for (id, g) in d.admit {
-                if !self.paused.contains(&g) {
-                    self.admit(id, g)
-                }
+                self.admit(id, g)
             }
             self.cursor = d.cursor;
             d.next
         };
+        self.check_stall(next.is_none() && self.groups.iter().any(|g| !g.paused));
         let Some(g) = next else { return };
-        let g = if self.paused.contains(&g) {
-            let Some(other) = self
-                .groups
-                .iter()
-                .filter(|x| !self.paused.contains(&x.id))
-                .min_by_key(|x| x.last_step)
-            else {
-                return;
-            };
-            other.id
-        } else {
-            g
-        };
         let Some(group) = self.groups.iter_mut().find(|x| x.id == g) else {
             return;
         };
@@ -613,11 +617,11 @@ impl<B: Backend> Engine<B> {
         }
     }
     fn fill_fifo(&mut self) {
-        if self.paused.contains(&1) {
+        if self.paused(1) {
             return;
         }
         while let Some(row) = self.waiting.first() {
-            if !matches!(self.pressure, Pressure::Normal | Pressure::Trial)
+            if !(self.pressure == Pressure::Normal || self.pressure.is_trial())
                 || self.jobs.len() - self.waiting.len() >= self.cfg.max_active
             {
                 break;
@@ -627,6 +631,7 @@ impl<B: Backend> Engine<B> {
                 groups.push(Group {
                     id: 1,
                     last_step: 0,
+                    paused: false,
                     rows: vec![],
                 })
             }
@@ -636,7 +641,7 @@ impl<B: Backend> Engine<B> {
                 break;
             }
             self.admit(row.id, 1);
-            if self.pressure == Pressure::Trial {
+            if self.pressure.is_trial() {
                 break;
             }
         }
@@ -823,6 +828,27 @@ mod relief_tests {
         assert_eq!(victims(&mut e, 501), 0);
         e.native_signal(501);
         assert_eq!(victims(&mut e, 501), 1);
+    }
+    #[test]
+    fn freed_buffers_get_a_reading_before_a_victim() {
+        let mut e = critical(0);
+        e.relieved(1);
+        assert_eq!(victims(&mut e, 1), 0);
+        assert_eq!(victims(&mut e, 400), 0);
+        e.pressure_sample(501, Some(7), false);
+        assert_eq!(victims(&mut e, 501), 1);
+    }
+    #[test]
+    fn rows_that_can_never_step_again_lose_a_victim() {
+        let mut e = critical(0);
+        e.pressure = Pressure::Constrained;
+        e.pressure_sample(1, Some(50), false);
+        e.backend_mut().spike = u64::MAX;
+        assert_eq!(victims(&mut e, 2), 0);
+        assert_eq!(victims(&mut e, 3), 0);
+        e.pressure_sample(501, Some(50), false);
+        assert_eq!(victims(&mut e, 501), 0);
+        assert_eq!(victims(&mut e, 502), 1);
     }
     #[test]
     fn emergencies_skip_delay() {
