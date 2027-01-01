@@ -433,6 +433,7 @@ impl<B: Backend> Engine<B> {
             arrival_ms: now_ms,
             bypasses: 0,
             admitted: 0,
+            prompt_done: 0,
         });
         self.emit(id, "queued");
         Ok(())
@@ -597,6 +598,10 @@ impl<B: Backend> Engine<B> {
                 return;
             }
             job.remaining -= a.consumed;
+            let group = self.groups.iter_mut().find(|x| x.id == g);
+            if let Some(row) = group.and_then(|x| x.rows.iter_mut().find(|r| r.id == id)) {
+                row.prompt_done += a.consumed
+            }
             job.left -= n;
             let complete = job.left == 0;
             if a.consumed > 0 {

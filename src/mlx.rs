@@ -161,6 +161,9 @@ impl MlxBackend {
     pub fn decode(&mut self, tokens: &[u32]) -> Result<String, String> {
         self.call(json!(["decode", tokens]))
     }
+    pub fn end_tokens(&mut self) -> Result<Vec<u32>, String> {
+        self.call(json!(["ends"]))
+    }
     pub fn release_unused(&mut self) -> Result<(), String> {
         self.call(json!(["clear"]))
     }
@@ -191,6 +194,18 @@ impl MlxBackend {
         limit: u64,
         sampling: (f32, f32),
         stop: bool,
+    ) -> Result<(), String> {
+        self.insert_until(g, id, prompt, limit, sampling, json!(stop))
+    }
+    /// `stop` is a list of end tokens, `true` for those of the model or `false` for none.
+    pub fn insert_until(
+        &mut self,
+        g: u64,
+        id: u64,
+        prompt: &[u32],
+        limit: u64,
+        sampling: (f32, f32),
+        stop: Value,
     ) -> Result<(), String> {
         if limit == 0
             || prompt.is_empty()
@@ -335,6 +350,9 @@ class Dense(BatchKVCache):
             self._idx -= gap
             self.left_padding -= gap
         self.resize(self._idx, gap)
+        if self.keys is not None:
+            # Start the copy now. Until it runs, the memory of removed rows stays in use.
+            mx.async_eval(self.keys, self.values)
 
     def extend(self, other):
         super().extend(other)
@@ -388,7 +406,7 @@ class Device:
         if not self.control:
             opts["caches"] = [[Empty() for _ in self.model.layers]]
             if stop:
-                opts["stop_sequences"] = [StopSequences([(t,) for t in self.tok.eos_token_ids])]
+                opts["stop_sequences"] = [StopSequences([(t,) for t in (self.tok.eos_token_ids if stop is True else stop)])]
             if temp >= 0.0001 and top_p > 0:
                 sampler = make_sampler(temp=temp, top_p=top_p)
                 opts["samplers"] = [lambda logits: sampler(logits.astype(mx.float32))]
@@ -450,6 +468,7 @@ def serve():
     actions = {k: getattr(device, k) for k in
                ("load", "insert", "step", "remove", "destroy", "render", "decode")}
     actions["clear"] = mx.clear_cache
+    actions["ends"] = lambda: sorted(device.tok.eos_token_ids)
     try:
         for line in sys.stdin:
             try:

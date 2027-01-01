@@ -51,6 +51,9 @@ pub struct Row {
     /// Position in the order of admission. Zero while the request waits.
     #[serde(default)]
     pub admitted: u64,
+    /// Prompt tokens the model has read. A group with an unread prompt is still prefilling.
+    #[serde(default)]
+    pub prompt_done: u64,
 }
 impl Row {
     fn age(&self) -> (u64, u64) {
@@ -217,7 +220,7 @@ fn idle_cost(prices: &Prices, row: &Row) -> Result<(u64, u64), Requirement> {
     let cfg = prices.cfg;
     let view = View::new(prices, cfg.baseline, 0).idle();
     let k = cfg.layout().price([row.positions()]).positions;
-    let Some(temp) = prices.temporary(1, row.positions(), cfg.chunk) else {
+    let Some(temp) = prices.temporary(Steps::New, 1, row.positions(), cfg.chunk) else {
         return Err(Requirement::Uncalibrated);
     };
     if view.score(k, temp).is_some() {
@@ -234,7 +237,7 @@ fn idle_cost(prices: &Prices, row: &Row) -> Result<(u64, u64), Requirement> {
     })
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Recovery {
     level: Pressure,
     since: u64,
@@ -303,21 +306,16 @@ impl Config {
             .price(g.rows.iter().map(Row::positions))
             .positions
     }
-    fn temporary_for(&self, rows: usize, positions: u64, chunk: u64) -> Option<u64> {
+    fn temporary_for(&self, steps: Steps, rows: usize, positions: u64, chunk: u64) -> Option<u64> {
         let Some(table) = &self.calibration else {
             return Some(self.temporary);
         };
         let mut temp = 0;
-        for kind in [
-            Kind::Prefill,
-            Kind::Decode,
-            Kind::Join,
-            Kind::Remove,
-            Kind::Transition,
-        ] {
-            let removing = kind == Kind::Remove;
-            let rows = rows - usize::from(removing);
-            let positions = if rows == 0 { 0 } else { positions };
+        for &kind in steps.kinds() {
+            let rows = rows - usize::from(kind == Kind::Remove);
+            if rows == 0 {
+                continue; // The last row leaves with its whole group.
+            }
             temp = temp.max(table.transient(Shape {
                 kind,
                 rows,
@@ -335,12 +333,45 @@ impl Config {
         }
     }
 }
+/// The operations that one price covers. Work that is over, such as reading a prompt, costs nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Steps {
+    /// Everything after a request starts in a group of its own.
+    New,
+    /// The same after it joins a running group, with the join.
+    Join,
+    Prefill,
+    Decode,
+    /// What a group may still need, for a change of the budget.
+    Prefilling,
+    Decoding,
+}
+impl Steps {
+    fn kinds(self) -> &'static [Kind] {
+        use Kind::*;
+        match self {
+            Self::New => &[Prefill, Decode],
+            Self::Join => &[Prefill, Decode, Join],
+            Self::Prefill => &[Prefill],
+            Self::Decode => &[Decode],
+            Self::Prefilling => &[Prefill, Transition, Decode, Remove],
+            Self::Decoding => &[Decode, Remove],
+        }
+    }
+}
+impl Group {
+    fn prefilling(&self) -> bool {
+        self.rows.iter().any(|r| r.prompt_done < r.prompt)
+    }
+}
+/// The steps, the number of rows, the longest row and the tokens of a step.
+type PriceKey = (Steps, usize, usize, u64);
 /// Temporary memory for one decision. The table is searched once for each measured size,
 /// because all lengths between two measured ones have the same price.
 struct Prices<'a> {
     cfg: &'a Config,
     lengths: Vec<u64>,
-    known: RefCell<HashMap<(usize, usize, u64), Option<u64>>>,
+    known: RefCell<HashMap<PriceKey, Option<u64>>>,
 }
 impl<'a> Prices<'a> {
     fn new(cfg: &'a Config) -> Self {
@@ -354,29 +385,53 @@ impl<'a> Prices<'a> {
             known: RefCell::default(),
         }
     }
-    fn temporary(&self, rows: usize, positions: u64, chunk: u64) -> Option<u64> {
+    fn temporary(&self, steps: Steps, rows: usize, positions: u64, chunk: u64) -> Option<u64> {
         let size = self.lengths.partition_point(|&n| n < positions);
         *self
             .known
             .borrow_mut()
-            .entry((rows, size, chunk))
-            .or_insert_with(|| self.cfg.temporary_for(rows, positions, chunk))
+            .entry((steps, rows, size, chunk))
+            .or_insert_with(|| self.cfg.temporary_for(steps, rows, positions, chunk))
     }
-    fn of_group(&self, group: &Group, chunk: u64) -> Option<u64> {
+    fn of_group(&self, steps: Steps, group: &Group, chunk: u64) -> Option<u64> {
         let longest = group.rows.iter().map(Row::positions).max()?;
-        self.temporary(group.rows.len(), longest, chunk)
+        self.temporary(steps, group.rows.len(), longest, chunk)
     }
-    fn lifetime(&self, groups: &[Group], chunk: u64) -> Option<u64> {
-        groups
-            .iter()
-            .try_fold(0, |t, g| Some(t.max(self.of_group(g, chunk)?)))
+    /// The next step of a group, which is prefill while any prompt is unread.
+    fn step(&self, group: &Group, chunk: u64) -> Option<u64> {
+        let steps = if group.prefilling() {
+            Steps::Prefill
+        } else {
+            Steps::Decode
+        };
+        self.of_group(steps, group, chunk)
+    }
+    /// The steps a group still needs. One that cannot run must not hold back the others.
+    fn lifetime(&self, group: &Group, chunk: u64) -> u64 {
+        let steps = if group.prefilling() {
+            Steps::New
+        } else {
+            Steps::Decode
+        };
+        self.of_group(steps, group, chunk).unwrap_or_default()
+    }
+    /// Everything that the reserved work may still do. None if a part was never measured.
+    fn everything(&self, groups: &[Group], chunk: u64) -> Option<u64> {
+        groups.iter().try_fold(0, |t, g| {
+            let steps = if g.prefilling() {
+                Steps::Prefilling
+            } else {
+                Steps::Decoding
+            };
+            Some(t.max(self.of_group(steps, g, chunk)?))
+        })
     }
 }
-/// What each group costs now, so that a candidate only prices the group it would change.
-struct Held(Vec<(u64, Option<u64>)>);
+/// Cache and temporary memory of each group, so that a candidate only prices the one it changes.
+struct Held(Vec<(u64, u64)>);
 impl Held {
     fn new(prices: &Prices, groups: &[Group], chunk: u64) -> Self {
-        let price = |g| (prices.cfg.cost(g), prices.of_group(g, chunk));
+        let price = |g| (prices.cfg.cost(g), prices.lifetime(g, chunk));
         Self(groups.iter().map(price).collect())
     }
 }
@@ -444,9 +499,22 @@ impl<'a> View<'a> {
         let tokens = self.cfg.reserve_tokens;
         if reserve && tokens > 0 {
             interactive = interactive.max(self.cfg.layout().price([tokens]).positions);
-            temp = temp.max(self.prices.temporary(1, tokens, self.chunk)?);
+            temp = temp.max(self.prices.temporary(Steps::New, 1, tokens, self.chunk)?);
         }
         self.score(interactive.checked_add(other)?, temp)
+    }
+}
+impl View<'_> {
+    /// The row fits in a new group beside nothing else, without using the interactive reserve.
+    fn servable(self, row: &Row) -> bool {
+        let k = self.cfg.layout().price([row.positions()]).positions;
+        row.class == I
+            || self
+                .prices
+                .temporary(Steps::New, 1, row.positions(), self.chunk)
+                .is_some_and(|t| {
+                    self.score(k, t).is_some() && self.score_held(0, k, t, true).is_some()
+                })
     }
 }
 #[derive(Debug, Clone, Copy, Eq)]
@@ -483,7 +551,7 @@ pub fn preview(cfg: &Config, groups: &[Group], used: u64, live: u64, budget: u64
     let positions = groups
         .iter()
         .try_fold(0u64, |sum, g| sum.checked_add(cfg.cost(g)));
-    let pricing = positions.zip(prices.lifetime(groups, cfg.chunk));
+    let pricing = positions.zip(prices.everything(groups, cfg.chunk.max(cfg.constrained_chunk)));
     let projected_peak = pricing.map(|(k, t)| view.pool.peak(cfg.dense(k), t));
     let safe = pricing.is_some_and(|(k, t)| view.score(k, t).is_some());
     let mut blockers = Vec::new();
@@ -507,7 +575,7 @@ fn place(
     held: &Held,
     row: &Row,
     confined: bool,
-) -> Result<Group, Reason> {
+) -> Result<(Group, usize, u64), Reason> {
     let cfg = view.cfg;
     let reserved_rows = if cfg.max_active >= 2 {
         cfg.max_active.div_ceil(8)
@@ -568,9 +636,11 @@ fn place(
                 refusal = Reason::WaitMemory;
                 priced = true;
             }
-            let mut temp = view
-                .prices
-                .temporary(before.len() + 1, lengths().max()?, view.chunk)?;
+            let steps = if new { Steps::New } else { Steps::Join };
+            let own =
+                view.prices
+                    .temporary(steps, before.len() + 1, lengths().max()?, view.chunk)?;
+            let mut temp = own;
             let (mut interactive, mut other) = (0u64, 0u64);
             let mut add = |class, cost| {
                 let sum = if class == I {
@@ -589,7 +659,7 @@ fn place(
                 .filter(|(i, _)| *i != index)
             {
                 add(group.class(), *cost)?;
-                temp = temp.max((*temporary)?);
+                temp = temp.max(*temporary);
             }
             let score = view.score_held(interactive, other, temp, false)?;
             if confined {
@@ -617,10 +687,10 @@ fn place(
             } else {
                 (true, score, id)
             };
-            Some((key, index))
+            Some((key, index, own))
         })
-        .min_by(|(a, _), (b, _)| a.cmp(b))
-        .map(|(_, index)| {
+        .min_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, index, own)| {
             let mut group = groups.get(index).cloned().unwrap_or(Group {
                 id: new_id,
                 last_step: 0,
@@ -628,7 +698,7 @@ fn place(
                 rows: vec![],
             });
             group.rows.push(row.clone());
-            group
+            (group, index, own)
         })
         .ok_or(refusal)
 }
@@ -741,7 +811,7 @@ pub(crate) fn decide_with_deadline(
         Some((0, 0))
     } else {
         prices
-            .temporary(1, cfg.reserve_tokens, cfg.chunk)
+            .temporary(Steps::New, 1, cfg.reserve_tokens, cfg.chunk)
             .map(|peak| (cfg.layout().price([cfg.reserve_tokens]).positions, peak))
     };
     for row in ordered {
@@ -793,8 +863,10 @@ pub(crate) fn decide_with_deadline(
         if pending == queue.len() {
             break;
         }
-        let mut idx = protected.filter(|&i| !queue[i].2).unwrap_or(pending);
-        if groups.is_empty() && queue[idx].1 {
+        let first = protected.filter(|&i| !queue[i].2);
+        let mut idx = first.unwrap_or(pending);
+        // On an idle engine, work that would use the reserve lets interactive work go first.
+        if first.is_none() && groups.is_empty() && !view.servable(&queue[idx].0) {
             while interactive < queue.len()
                 && (queue[interactive].0.class != I || queue[interactive].2)
             {
@@ -816,8 +888,8 @@ pub(crate) fn decide_with_deadline(
             plan.reasons.insert(row.id, Reason::WaitProtectedRequest);
             continue;
         }
-        let group = match place(view, &groups, &held, row, confined) {
-            Ok(group) => group,
+        let (group, index, temporary) = match place(view, &groups, &held, row, confined) {
+            Ok(placed) => placed,
             Err(reason) => {
                 plan.reasons.insert(row.id, reason);
                 continue;
@@ -825,16 +897,20 @@ pub(crate) fn decide_with_deadline(
         };
         plan.reasons.insert(
             row.id,
-            if groups.iter().any(|g| g.id == group.id) {
+            if index < groups.len() {
                 Reason::AdmittedJoin
             } else {
                 Reason::AdmittedNewGroup
             },
         );
         plan.admit.push((row.id, group.id));
-        groups.retain(|g| g.id != group.id);
-        groups.push(group);
-        held = Held::new(&prices, &groups, view.chunk);
+        let cost = (cfg.cost(&group), temporary);
+        if index < groups.len() {
+            (groups[index], held.0[index]) = (group, cost);
+        } else {
+            groups.push(group);
+            held.0.push(cost);
+        }
         let age = queue.remove(idx).0.age();
         for (older, _, _) in &mut queue {
             if older.age() < age {
@@ -855,7 +931,7 @@ pub(crate) fn decide_with_deadline(
         .iter()
         .try_fold(0u64, |sum, (cost, _)| sum.checked_add(*cost));
     let step_fits = |g: &Group, chunk| {
-        held.zip(prices.of_group(g, chunk))
+        held.zip(prices.step(g, chunk))
             .is_some_and(|(k, t)| view.score(k, t).is_some())
     };
     groups.retain(|g| !g.paused);
@@ -886,6 +962,7 @@ mod tests {
             arrival_ms: 0,
             bypasses: 0,
             admitted: 0,
+            prompt_done: 0,
         }
     }
     fn group(row: Row) -> Group {

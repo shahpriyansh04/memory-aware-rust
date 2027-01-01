@@ -80,6 +80,46 @@ pub fn stop(child: &mut Child) -> io::Result<()> {
     child.wait()?;
     Ok(())
 }
+/// Ask a process to stop, then force it after `grace_s` seconds. One that is gone is fine.
+/// Windows has no such question for a program without a window, so there it is forced at once.
+pub fn stop_process(pid: u32, grace_s: f64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&pid| pid > 1)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        // SAFETY: kill takes two numbers. A positive one names a single process.
+        let send = |signal| match unsafe { libc::kill(pid, signal) } {
+            0 => Ok(true),
+            _ => match io::Error::last_os_error() {
+                e if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+                e => Err(e),
+            },
+        };
+        let end = Instant::now() + std::time::Duration::from_secs_f64(grace_s.clamp(0., 3600.));
+        if !send(libc::SIGTERM)? {
+            return Ok(());
+        }
+        while Instant::now() < end {
+            if !send(0)? {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        send(libc::SIGKILL).map(|_| ())
+    }
+    #[cfg(windows)]
+    {
+        let _ = grace_s;
+        windows::end(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, grace_s);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
 pub fn footprint() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {

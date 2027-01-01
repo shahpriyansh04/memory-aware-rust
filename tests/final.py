@@ -67,16 +67,21 @@ def connect(runner, tiny):
     correctness.compare = rust.compare_replies
     g4_decisions.measure = rust.measure_decisions
 
-    # Tests of the service start the Rust program. Tests of Python code are replaced by Rust's own.
+    # Tests of the service start the Rust program. Tests of the scheduler, memory, models and
+    # operating systems call the Rust code. What is left tests Python's own classes, such as its
+    # gateway, and is replaced by the tests of Rust.
     python_tests = memory.run_tests
     os.environ["PYTEST_PLUGINS"] = "rust_service"
     os.environ["PYTHONPATH"] = str(rust.ROOT / "tests")
     os.environ["RUST_SERVICE_BINARY"] = str(rust.SERVICE)
     os.environ["RUST_SERVICE_HOME"] = str(rust.ROOT / "bench-results" / "e2e-home")
 
-    def run_tests(folder, tests, *more, **options):
+    def run_tests(folder, tests, environment=None, *more, **options):
         if any(test.startswith("tests/e2e") for test in tests):
-            return python_tests(folder, tests, *more, **options)
+            return python_tests(folder, tests, environment, *more, **options)
+        if all(test.startswith(rust.INSIDE) for test in tests if test.startswith("tests/")):
+            inside = {**(environment or {}), "RUST_BRIDGE": "1"}
+            return python_tests(folder, tests, inside, *more, **options)
         return rust.cargo_tests(folder)
 
     for module in (correctness, g2_service, g3_platforms, g4_endurance, memory, pressure, units):
@@ -97,7 +102,29 @@ def connect(runner, tiny):
 
 
 def plan(g3, python):
-    """The checks of gate G3 that say something about the Rust program."""
+    """All checks of gate G3, and Rust's own tests."""
+    import rust_bridge
+    import rust_service
+
+    g3._native_platform = lambda system, folder: rust_bridge.RustPlatform()
+    on_gpu, suite = g3.backend_on_gpu, g3.suite
+
+    def backend_on_gpu(system, folder):
+        if system != "macos":
+            return g3.Check("", "not_tested", "Rust runs llama.cpp on the CPU only.")
+        return on_gpu(system, folder)
+
+    def noted(name, tests, needed=()):
+        """A part that Rust leaves out on purpose is named in the report but is no gap."""
+        known = (rust_bridge.BY_DESIGN, *rust_service.DIFFERENT.values(), rust_service.ONLY_PYTHON)
+        by_design = lambda r: r.outcome == "skipped" and any(why in r.reason for why in known)
+        rest = replace(tests, records=tuple(r for r in tests.records if not by_design(r)))
+        check = suite(name, rest, needed)
+        notes = [f"{r.name}: {r.reason}" for r in tests.records if by_design(r)]
+        gaps = check.measurements.get("not_tested", [])
+        return replace(check, measurements={**check.measurements, "not_tested": gaps + notes})
+
+    g3.backend_on_gpu, g3.suite = backend_on_gpu, noted
 
     def policy():
         text = (rust.ROOT / "src" / "policy.rs").read_text("utf-8")
@@ -106,9 +133,9 @@ def plan(g3, python):
         return g3.Check("", "passed", "The policy names no operating system.")
 
     def checks(system, folder, quick):
-        service = [c for c in python(system, folder, quick) if c[0] == "demonstration"]
+        others = [c for c in python(system, folder, quick) if c[0] != "policy"]
         own = lambda: g3.suite("", rust.cargo_tests(folder / "rust_tests"))
-        return [("policy", True, policy), ("rust_tests", True, own), *service]
+        return [("policy", True, policy), ("rust_tests", True, own), *others]
 
     return checks
 

@@ -98,6 +98,13 @@ fn refused(reason: &str) -> ! {
 fn limit(v: &Value, k: &str, default: u64) -> u64 {
     v[k].as_u64().filter(|n| *n > 0).unwrap_or(default)
 }
+/// What was added to the decoded reply. An unfinished character at its end is held back.
+pub fn new_text<'a>(full: &'a str, shown: &mut usize) -> Option<&'a str> {
+    let stable = full.trim_end_matches('\u{fffd}');
+    let new = stable.get(*shown..)?;
+    *shown = stable.len();
+    Some(new)
+}
 pub fn run() -> io::Result<()> {
     let intake = Arc::new(intake::Intake::default());
     let (tx, rx) = mpsc::channel();
@@ -649,10 +656,8 @@ pub fn run() -> io::Result<()> {
                     } else {
                         "x".repeat(s.tokens.len())
                     };
-                    let stable = full.trim_end_matches('\u{fffd}');
-                    if let Some(new) = stable.get(s.shown..) {
+                    if let Some(new) = new_text(&full, &mut s.shown) {
                         let (text, done) = s.filter.push(new);
-                        s.shown = stable.len();
                         if !text.is_empty() {
                             emit(Delta {
                                 request_id,

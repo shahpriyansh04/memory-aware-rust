@@ -20,12 +20,30 @@ The second line lists the tests, how long they take and what is missing. It star
 | Test | What runs for Rust |
 |---|---|
 | `g1_*`, `pressure` | `examples/bench_run.rs` replays the trace with the engine or its plain queue. MLX-LM is the unchanged control. |
-| `correctness` | Greedy replies of the Rust engine, alone and in one group, compared with MLX-LM |
+| `correctness` | Greedy replies of the Rust engine, alone and in one group, compared with MLX-LM, and the Python tests of the MLX backend, called on Rust |
 | `g4_decisions` | `examples/decide.rs` times the Rust scheduler on the states of the Python load |
 | `memory`, `g2_service`, `g4_service`, `g4_short_run`, `g4_endurance` | The same service tests, started with the Rust executable |
-| `g3_platforms` | The demonstration against the Rust service, and `cargo test` |
+| `g3_platforms` | The same checks: platform and model tests called on Rust, the demonstration, the pressure levels. `cargo test` is added. |
 
-Unit tests of Python modules cannot run on Rust code. Where a final test includes them, `cargo test` runs in their place.
+## The automatic suite
+
+```sh
+uv run --project ../memory-aware --extra mlx --extra llamacpp python tests/suite.py
+```
+
+This runs the Python tests unchanged on Rust, in a few minutes, without a model or a Mac. `examples/bridge.rs` lets them call the Rust scheduler, memory model, model backends and platform code. The service tests start the Rust program. On Linux:
+
+| Of 2,086 Python tests | |
+|---|---:|
+| passed on Rust | 286 |
+| failed | 0 |
+| different: Rust does it in another way or has no such part | 121 |
+| elsewhere: needs macOS, Windows, a GPU, a real model or Docker | 125 |
+| Python only: tests a Python class and never calls Rust | 1,554 |
+
+A test that passes without calling Rust counts as Python only, never as passed. `bench-results/suite/report.md` names each test that was not counted, with the reason. The Python-only tests build Python's own gateway, worker, settings and command line from parts, with stand-ins inside. They cannot be called on Rust. 57 service tests and `cargo test` cover the same areas in Rust, but less closely. Where a final test includes such tests, `cargo test` runs in their place.
+
+Known gaps in Rust: it does not raise measured costs while it serves, a failed device step ends all requests instead of one group, and llama.cpp runs on the CPU only. While the first one is open, `g3_platforms` reports "not tested", not "passed".
 
 Two shorter checks need no model and no Mac:
 

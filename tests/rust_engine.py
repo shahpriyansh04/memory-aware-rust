@@ -23,6 +23,9 @@ from engine_app.contracts.memory import UNIFIED
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = Path(engine_app.__file__).resolve().parents[2]
+INSIDE = ("tests/platforms/linux", "tests/platforms/macos", "tests/platforms/windows",
+          "tests/backends/mlx", "tests/backends/llamacpp", "tests/policy", "tests/memory")
+"""Python tests that can call the Rust code directly, see tests/rust_bridge.py."""
 EXE = ".exe" if os.name == "nt" else ""
 RELEASE = ROOT / "target" / "release"
 SERVICE = RELEASE / f"memory-aware{EXE}"
@@ -56,10 +59,11 @@ def as_question(state, limits, memory):
     home = facts.pop(memory.temporary_pool)
     late = 10**9
 
-    def row(id, service_class, shape, arrival, bypasses=0, admitted=0):
+    def row(id, service_class, shape, arrival, bypasses=0, admitted=0, done=0):
         return {"id": int(re.search(r"\d+$", id)[0]), "class": str(service_class),
                 "prompt": shape.prompt_tokens, "reply": shape.max_output_tokens,
-                "arrival_ms": arrival, "bypasses": bypasses, "admitted": admitted}
+                "arrival_ms": arrival, "bypasses": bypasses, "admitted": admitted,
+                "prompt_done": done}
 
     pool = lambda f: dict(baseline=f.baseline, used=f.in_use, live=f.live_cache, budget=f.budget)
     return dict(
@@ -74,7 +78,7 @@ def as_question(state, limits, memory):
         pressure=pressure_word(state.pressure),
         used=home.in_use, live=home.live_cache, now_ms=late,
         groups=[dict(id=g.id, last_step=g.last_dispatch, paused=g.paused,
-                     rows=[row(r.id, g.service_class, r.shape, 0, admitted=r.admitted)
+                     rows=[row(r.id, g.service_class, r.shape, 0, admitted=r.admitted, done=r.prompt_done)
                            for r in g.rows]) for g in state.groups],
         waiting=[row(w.id, w.service_class, w.shape,
                      w.arrival if w.expires_at <= state.now else late + w.arrival, w.bypasses)
@@ -419,8 +423,8 @@ def has_mlx():
 # Which program a result belongs to
 
 PROGRAM = ("src", "Cargo.toml", "Cargo.lock", "examples", "tests/rust_engine.py",
-           "tests/rust_service.py")
-REFERENCE_PROGRAM = ("src", "bench/targets", "bench/final", "bench/load", "tests/e2e", *(
+           "tests/rust_service.py", "tests/rust_bridge.py", "tests/rust_scheduler.py")
+REFERENCE_PROGRAM = ("src", "bench/targets", "bench/final", "bench/load", "tests/e2e", "tests/conformance", *INSIDE, *(
     f"bench/{name}.py" for name in ("builtin", "gate", "metrics", "runner", "target", "timing",
                                     "trace")))
 

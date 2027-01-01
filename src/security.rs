@@ -56,7 +56,7 @@ use crate::platform::windows::private;
 fn private(_: &Path, _: &str) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
-fn locked(path: &Path) -> Result<File, String> {
+fn private_parent(path: &Path) -> Result<&Path, String> {
     let dir = parent(path);
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -74,6 +74,10 @@ fn locked(path: &Path) -> Result<File, String> {
             return Err(PRIVATE.into());
         }
     }
+    Ok(dir)
+}
+fn locked(path: &Path) -> Result<File, String> {
+    let dir = private_parent(path)?;
     let file = private(&dir.join(".engine.lock"), "lock").map_err(|_| PRIVATE)?;
     file.lock().map_err(|_| PRIVATE)?;
     Ok(file)
@@ -92,6 +96,17 @@ fn atomic(path: &Path, data: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(tmp);
     }
     result.map_err(|_| PRIVATE.to_string())
+}
+/// Replace a file that only this user can read. Links are refused, not followed.
+pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
+    private_parent(path)?;
+    if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        return Err(PRIVATE.into());
+    }
+    atomic(path, data)
+}
+pub fn is_private(path: &Path) -> bool {
+    private(path, "read").is_ok()
 }
 #[derive(Clone, Debug)]
 pub struct Principal {

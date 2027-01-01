@@ -56,7 +56,13 @@ struct Row {
     last: Option<u32>,
     generated: u64,
     limit: u64,
-    stop: bool,
+    stop: Stop,
+}
+/// What ends a reply before its limit.
+pub enum Stop {
+    Never,
+    Model,
+    Tokens(Vec<u32>),
 }
 pub struct Llama {
     child: Child,
@@ -132,7 +138,11 @@ impl Llama {
                 return Err("Invalid GGUF cache geometry".into());
             }
             let base = fixed.saturating_add(scratch);
-            let fitting = capacity(budget, base, bpt)?;
+            // The working buffers shrink with the cache, so a smaller one may still fit.
+            let fitting = match capacity(budget, base, bpt) {
+                Err(_) if cells > 1024 => (cells / 2 / 256 * 256).max(1024),
+                found => found?,
+            };
             if fitting >= cells {
                 d.active = base + cells * bpt;
                 break;
@@ -146,6 +156,10 @@ impl Llama {
         d.vocab = vocab;
         Ok(d)
     }
+    /// Cache bytes that hold tokens now. They are part of the cells made at load.
+    fn live(&self) -> u64 {
+        self.rows.values().map(|r| r.pos as u64 * self.bpt).sum()
+    }
     fn add(
         &mut self,
         g: u64,
@@ -153,7 +167,7 @@ impl Llama {
         p: &[u32],
         n: u64,
         s: (f32, f32),
-        stop: bool,
+        stop: Stop,
     ) -> Result<(), String> {
         let total = p.len() as u64 + n.min(self.context);
         if n == 0
@@ -196,7 +210,7 @@ impl Backend for Llama {
         (self.active, 0)
     }
     fn insert(&mut self, g: u64, id: u64, p: &[u32], n: u64) -> Result<(), String> {
-        self.add(g, id, p, n, (0., 1.), false)
+        self.add(g, id, p, n, (0., 1.), Stop::Never)
     }
     fn remove(&mut self, g: u64, id: u64) -> Result<(), String> {
         let seq = self.rows.get(&(g, id)).ok_or("Unknown GGUF row")?.seq;
@@ -244,7 +258,12 @@ impl Backend for Llama {
                 r.last = Some(t);
                 r.generated += 1;
                 a.tokens.push(t);
-                if eos && r.stop {
+                let stop = match &r.stop {
+                    Stop::Never => false,
+                    Stop::Model => eos,
+                    Stop::Tokens(ends) => ends.contains(&t),
+                };
+                if stop {
                     a.finish = Some("stop".into())
                 } else if r.generated == r.limit {
                     a.finish = Some("length".into())
@@ -295,7 +314,7 @@ impl Runtime {
     pub fn measurements(&self) -> [u64; 4] {
         match self {
             Self::Mlx(d) => d.measurements(),
-            Self::Llama(d) => [d.active, 0, 0, d.active],
+            Self::Llama(d) => [d.active, d.live(), 0, d.active],
         }
     }
     pub fn release_unused(&mut self) -> Result<(), String> {
@@ -327,7 +346,32 @@ impl Runtime {
     ) -> Result<(), String> {
         match self {
             Self::Mlx(d) => d.insert_sampled(g, id, p, n, s, stop),
-            Self::Llama(d) => d.add(g, id, p, n, s, stop),
+            Self::Llama(d) => {
+                let stop = if stop { Stop::Model } else { Stop::Never };
+                d.add(g, id, p, n, s, stop)
+            }
+        }
+    }
+    /// Like `insert_sampled`, with end tokens chosen by the caller.
+    pub fn insert_until(
+        &mut self,
+        g: u64,
+        id: u64,
+        p: &[u32],
+        n: u64,
+        s: (f32, f32),
+        ends: Vec<u32>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Mlx(d) => d.insert_until(g, id, p, n, s, json!(ends)),
+            Self::Llama(d) => d.add(g, id, p, n, s, Stop::Tokens(ends)),
+        }
+    }
+    /// The tokens that end a reply of this model.
+    pub fn end_tokens(&mut self) -> Result<Vec<u32>, String> {
+        match self {
+            Self::Mlx(d) => d.end_tokens(),
+            Self::Llama(d) => d.call(json!(["ends"])),
         }
     }
 }
@@ -440,6 +484,7 @@ def run(op,*args):
         out=list(tokens[:n])
         if bos>=0 and L.llama_vocab_get_add_bos(vocab) and out[:1]!=[bos]:out.insert(0,bos)
         return out
+    if op=='ends':return [t for t in range(vocab_size) if L.llama_vocab_is_eog(vocab,t)]
     if op=='decode':return b''.join(map(piece,args[0])).decode(errors='replace')
     if op=='start':
         seq,(temp,top_p)=args

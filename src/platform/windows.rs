@@ -48,6 +48,30 @@ pub fn footprint() -> Option<u64> {
     } != 0)
         .then_some(info.PrivateUsage as u64)
 }
+/// End a process. One that is already gone is fine.
+pub fn end(pid: u32) -> io::Result<()> {
+    // SAFETY: own and close the handle returned by Windows.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            let error = io::Error::last_os_error();
+            // ERROR_INVALID_PARAMETER: no process has this number.
+            return if error.raw_os_error() == Some(87) {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        let handle = OwnedHandle::from_raw_handle(handle);
+        if TerminateProcess(handle.as_raw_handle(), 1) == 0
+            && WaitForSingleObject(handle.as_raw_handle(), 0) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        WaitForSingleObject(handle.as_raw_handle(), 5000);
+    }
+    Ok(())
+}
 pub fn pressure() -> Option<Level> {
     fn active(kind: MEMORY_RESOURCE_NOTIFICATION_TYPE) -> Option<bool> {
         // SAFETY: own and close the handle returned by Windows.
