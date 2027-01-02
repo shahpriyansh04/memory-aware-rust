@@ -55,6 +55,36 @@ impl Backend for Device {
             Self::Real(d, _) => d.lock().unwrap().memory(),
         }
     }
+    fn reusable(&self) -> u64 {
+        match self {
+            Self::Sim(d) => d.reusable(),
+            Self::Real(d, _) => d.lock().unwrap().reusable(),
+        }
+    }
+    fn peak_seen(&self) -> u64 {
+        match self {
+            Self::Sim(d) => d.peak_seen(),
+            Self::Real(d, _) => d.lock().unwrap().peak_seen(),
+        }
+    }
+    fn release_unused(&mut self) -> Result<(), String> {
+        match self {
+            Self::Sim(d) => d.release_unused(),
+            Self::Real(d, _) => d.lock().unwrap().release_unused(),
+        }
+    }
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Sim(d) => d.is_alive(),
+            Self::Real(d, _) => d.lock().unwrap().is_alive(),
+        }
+    }
+    fn destroy(&mut self, g: u64, ids: &[u64]) -> Result<(), String> {
+        match self {
+            Self::Sim(d) => d.destroy(g, ids),
+            Self::Real(d, _) => d.lock().unwrap().destroy(g, ids),
+        }
+    }
 }
 fn emit(m: Message) -> io::Result<()> {
     send(io::stdout().lock(), m)
@@ -81,6 +111,7 @@ struct Stream {
     shown: usize,
     filter: StopFilter,
     stopped: bool,
+    admitted: Option<&'static str>,
 }
 fn sampling_params(v: &Value) -> Option<(f32, f32)> {
     let t = v.get("temperature").map_or(Some(0.), Value::as_f64)?;
@@ -184,6 +215,7 @@ pub fn run() -> io::Result<()> {
             cfg.temporary = 256 * crate::memory::MIB;
             let mut device = Fake::default();
             device.spike = cfg.baseline;
+            device.bytes_per_token = cfg.bytes_per_token;
             Device::Sim(device)
         }
         "mlx" | "llamacpp" => {
@@ -210,10 +242,6 @@ pub fn run() -> io::Result<()> {
         }
         _ => refused("Unknown backend."),
     };
-    if !crate::policy::fits(&cfg, &[], cfg.baseline, 0) {
-        refused("Unsafe budget.");
-    }
-    let baseline = cfg.baseline;
     let bpt = cfg.bytes_per_token;
     let block_tokens = cfg.block;
     let cells = cfg.cells;
@@ -225,7 +253,19 @@ pub fn run() -> io::Result<()> {
     let layout = if cells.is_some() { "cells" } else { "dense" };
     let installed_revision =
         crate::catalog::installed_revision(model.path.as_ref(), &model.alias, &model.backend);
+    // The processes of this worker count too, also the one that holds the model.
+    let model_process = real.as_ref().map(|d| d.lock().unwrap().process());
+    let footprint =
+        |own: Option<u64>| Some(own?.saturating_add(platform::footprint_of(model_process?)?));
     let mut engine = Engine::new(device, cfg);
+    if let Some(bytes) = footprint(platform::footprint()) {
+        engine.note_footprint(bytes);
+    }
+    engine.set_baseline();
+    let baseline = engine.baseline();
+    if !engine.preview_budget(engine.budget()) {
+        refused("Unsafe budget.");
+    }
     engine.context = context;
     assert!(engine.set_victim_order(victim_order));
     intake.tokenize(jobs, tx, real.clone());
@@ -265,7 +305,8 @@ pub fn run() -> io::Result<()> {
     loop {
         let now = start.elapsed().as_millis() as u64;
         // Only one trial may start before memory is read again.
-        if trial || reading.is_none_or(|t| now >= t + 250) {
+        let overrun = engine.pressure == Pressure::Normal && !engine.within_budget();
+        if trial || overrun || engine.needs_reading() || reading.is_none_or(|t| now >= t + 250) {
             reading = Some(now);
             if real.is_some() || simulation.is_some() {
                 let word = simulation
@@ -292,12 +333,18 @@ pub fn run() -> io::Result<()> {
                         signal: level.map(|l| (mac.now_ms(), l)),
                     }
                 };
+                missing.clear();
+                if let Some(bytes) = footprint(r.footprint) {
+                    engine.note_footprint(bytes);
+                } else if real.is_some() {
+                    missing.push("process_memory");
+                }
                 let native = match r.level(mac.now_ms()) {
+                    _ if engine.take_allocation_failure() => Pressure::Critical,
                     Level::Warning => Pressure::Constrained,
                     Level::Critical => Pressure::Critical,
                     Level::Normal => Pressure::Normal,
                 };
-                missing.clear();
                 let stale = r
                     .signal
                     .is_none_or(|(t, _)| mac.now_ms().saturating_sub(t) >= 2000);
@@ -313,14 +360,8 @@ pub fn run() -> io::Result<()> {
                     missing.push("available");
                 }
                 let previous = engine.pressure;
-                engine.pressure = recovery.update(
-                    now,
-                    percent,
-                    stale,
-                    engine.preview_budget(engine.budget()),
-                    native,
-                    trial,
-                );
+                engine.pressure =
+                    recovery.update(now, percent, stale, engine.within_budget(), native, trial);
                 engine.pressure_sample(now, percent, false);
                 if let Some((t, Level::Critical)) = r.signal {
                     engine.native_signal(now.saturating_sub(mac.now_ms().saturating_sub(t)));
@@ -339,11 +380,12 @@ pub fn run() -> io::Result<()> {
                 if matches!(
                     engine.pressure.level(),
                     Pressure::Constrained | Pressure::Critical
-                ) && let Some(model) = &real
-                {
-                    let mut model = model.lock().unwrap();
-                    let reusable = model.measurements()[2] > 0;
-                    model.release_unused().map_err(io::Error::other)?;
+                ) {
+                    let reusable = engine.backend_mut().reusable() > 0;
+                    if reusable {
+                        let released = engine.backend_mut().release_unused();
+                        released.map_err(io::Error::other)?;
+                    }
                     let critical = Pressure::Critical;
                     if reusable && engine.pressure == critical && previous != critical {
                         engine.relieved(now);
@@ -522,6 +564,7 @@ pub fn run() -> io::Result<()> {
                                     shown: 0,
                                     filter: StopFilter::new(stop),
                                     stopped: false,
+                                    admitted: None,
                                 },
                             );
                             let _ =
@@ -554,7 +597,7 @@ pub fn run() -> io::Result<()> {
                                 _ if stream.tokens.is_empty() => "prefill",
                                 _ => "decode",
                             };
-                            requests.push(json!({"id":stream.id,"client_id":engine.client(r.id),"service_class":r.class,"state":state,"reason":engine.reason(r.id),"group_id":g,"prompt_tokens":r.prompt,"generated_tokens":stream.tokens.len(),"max_output_tokens":r.reply}));
+                            requests.push(json!({"id":stream.id,"client_id":engine.client(r.id),"service_class":r.class,"state":state,"reason":stream.admitted.map_or_else(||json!(engine.reason(r.id)),|a|json!(a)),"group_id":g,"prompt_tokens":r.prompt,"generated_tokens":stream.tokens.len(),"max_output_tokens":r.reply}));
                         }
                         for g in engine.groups() {
                             let charge = block.price(g.rows.iter().map(|r| r.positions()));
@@ -615,7 +658,7 @@ pub fn run() -> io::Result<()> {
                 versions.insert(g.id, (rows, next_version));
             }
         }
-        let fatal = events.iter().any(|e| e.kind == "failed_device");
+        let fatal = engine.is_closed();
         for e in events {
             let Some(s) = streams.get_mut(&e.id) else {
                 continue;
@@ -634,15 +677,16 @@ pub fn run() -> io::Result<()> {
                 "admitted" => {
                     trial |= engine.pressure.is_trial();
                     let joined = engine.reason(e.id) == Some(crate::policy::Reason::AdmittedJoin);
+                    let reason = if joined {
+                        "admitted_join"
+                    } else {
+                        "admitted_new_group"
+                    };
+                    s.admitted = Some(reason);
                     emit(Admitted {
                         request_id,
                         prompt_tokens: s.prompt,
-                        reason: if joined {
-                            "admitted_join"
-                        } else {
-                            "admitted_new_group"
-                        }
-                        .into(),
+                        reason: reason.into(),
                     })?
                 }
                 "chunk" => (),

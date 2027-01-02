@@ -174,6 +174,12 @@ def measure_decisions(decisions, first_states, active=None, waiting=None, say=la
     times = {name: [] for name in ("decisions", "first", "status", "budget")}
     engines = different = 0
 
+    def as_one(kind):
+        """Every plan of one decision. Their times are added up."""
+        times[kind].append(0.0)
+        for question in seen:
+            yield kind, question
+
     def states():
         nonlocal engines
         while len(times["decisions"]) < decisions:
@@ -185,15 +191,15 @@ def measure_decisions(decisions, first_states, active=None, waiting=None, say=la
                     break
                 seen.clear()
                 loaded.tick()
-                # A plan can be made again after buffers are released. The last one counts.
-                yield "decisions", seen[-1]
+                # A plan can be made again after buffers are released. All of them take time.
+                yield from as_one("decisions")
             engines += 1
             say(f"{len(times['decisions'])} decisions of {engines} engines")
         for seed in range(first_states):
             loaded = loaded_engine(python.FIRST_SEED + seed, active, waiting, watching)
             seen.clear()
             loaded.engine._decide(())
-            yield "first", seen[-1]
+            yield from as_one("first")
 
     kept = []
 
@@ -204,7 +210,7 @@ def measure_decisions(decisions, first_states, active=None, waiting=None, say=la
 
     for answer, (took, status, budget) in ask(questions()):
         kind, state, plan = kept.pop()
-        times[kind].append(took / 1e9)
+        times[kind][-1] += took / 1e9
         times["status"].append(status / 1e9)
         times["budget"].append(budget / 1e9)
         ours, theirs = comparable_rust(answer, state), comparable(plan, state)
@@ -218,7 +224,7 @@ def measure_decisions(decisions, first_states, active=None, waiting=None, say=la
                 one["next step"][0] = name(one["next step"][0])
         different += ours != theirs
     if different:
-        print(f"  {different} of these decisions differ from Python's", flush=True)
+        raise RustError(f"{different} decisions differ from those of Python")
     return python.Result(active, waiting, engines, *(python.times(times[k]) for k in times))
 
 
@@ -422,7 +428,7 @@ def has_mlx():
 
 # Which program a result belongs to
 
-PROGRAM = ("src", "Cargo.toml", "Cargo.lock", "examples", "tests/rust_engine.py",
+PROGRAM = ("src", "Cargo.toml", "Cargo.lock", "examples", "build.rs", "tests/final.py", "tests/rust_engine.py",
            "tests/rust_service.py", "tests/rust_bridge.py", "tests/rust_scheduler.py")
 REFERENCE_PROGRAM = ("src", "bench/targets", "bench/final", "bench/load", "tests/e2e", "tests/conformance", *INSIDE, *(
     f"bench/{name}.py" for name in ("builtin", "gate", "metrics", "runner", "target", "timing",

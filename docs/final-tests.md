@@ -5,9 +5,9 @@
 Clone both repositories next to each other. Run everything from this one.
 
 ```sh
-uv sync --project ../memory-aware --locked --extra mlx
-uv run --project ../memory-aware --extra mlx python tests/final.py
-uv run --project ../memory-aware --extra mlx python tests/final.py g4_decisions
+uv sync --project ../memory-aware --locked --extra mlx --extra llamacpp
+uv run --project ../memory-aware --extra mlx --extra llamacpp python tests/final.py
+uv run --project ../memory-aware --extra mlx --extra llamacpp python tests/final.py g4_decisions
 ```
 
 The second line lists the tests, how long they take and what is missing. It starts nothing. The third starts one test. Results are in `bench-results/final/final-report.md`. A test that can pause continues when it is started again.

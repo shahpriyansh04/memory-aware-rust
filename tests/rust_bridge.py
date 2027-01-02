@@ -7,7 +7,9 @@ so that it never counts as passed.
 
 import asyncio
 import ctypes
+import importlib.util
 import json
+import shlex
 import os
 from pathlib import Path
 import re
@@ -321,9 +323,11 @@ def recovers(percent):
 def on_the_cpu():
     """Small models must give the same numbers on every machine, as in the Python tests."""
     file = Path(tempfile.mkdtemp(prefix="rust-tests-")) / "python"
-    # Rust starts it with: -I -u -c CODE
-    file.write_text(f"#!{sys.executable} -Iu\nimport sys\nimport mlx.core as mx\n"
-                    "mx.set_default_device(mx.cpu)\nexec(compile(sys.argv[-1], 'adapter', 'exec'))\n")
+    script = file.with_name("adapter.py")
+    script.write_text("import sys\nimport mlx.core as mx\nmx.set_default_device(mx.cpu)\n"
+                      "exec(compile(sys.argv[-1], 'adapter', 'exec'))\n")
+    # Rust starts it with: -I -u -c CODE. A #! line with Python itself allows no space in its path.
+    file.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -Iu {shlex.quote(str(script))} "$@"\n')
     file.chmod(0o700)
     return str(file)
 
@@ -333,7 +337,7 @@ def install():
     from dataclasses import replace
 
     import rust_scheduler
-    from engine_app.backends.llamacpp import backend as llamacpp_backend, plugin as llamacpp
+    from engine_app.backends.llamacpp import plugin as llamacpp
     from engine_app.backends.mlx import backend as mlx_backend, tokenizer as mlx_tokenizer
     from engine_app.backends.mlx import plugin as mlx
     from engine_app.platforms.linux import adapter as linux, plugin as linux_plugin
@@ -351,7 +355,10 @@ def install():
     rust_scheduler.install()
     mlx_tokenizer.MlxTokenizer = tokenizer_of
     mlx_backend.MlxBackend = lambda: RustBackend("mlx")
-    llamacpp_backend.LlamaCppBackend = lambda: RustBackend("llamacpp")
+    if importlib.util.find_spec("llama_cpp"):
+        from engine_app.backends.llamacpp import backend as llamacpp_backend
+
+        llamacpp_backend.LlamaCppBackend = lambda: RustBackend("llamacpp")
     for module, plugin, name in ((linux, linux_plugin, "LinuxPlatform"),
                                  (macos, macos_plugin, "MacPlatform"),
                                  (windows, windows_plugin, "WindowsPlatform")):

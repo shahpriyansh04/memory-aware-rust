@@ -10,7 +10,13 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs, io::Write, path::PathBuf, process::Command};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::Command,
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -292,7 +298,27 @@ fn doubling(most: usize) -> impl Iterator<Item = usize> {
         .chain([most])
 }
 
-const KINDS: [&str; 5] = ["join", "prefill", "finish_prefill", "decode", "remove"];
+/// The long row starts to write this many positions before a new cache block begins.
+const LEAD: u64 = 16;
+/// Reply limit of the long row, enough for all rows to write in that new block.
+const REPLY: u64 = 40;
+/// Reply tokens of the long row when a short one is canceled.
+const REMOVE_AFTER: usize = 20;
+/// Full chunks that all rows read together.
+const SHARED_STEPS: u64 = 2;
+type Peaks = BTreeMap<&'static str, u64>;
+
+/// The step at which each row joins, and its prompt length. The long row is first.
+fn joins(rows: usize, prompt: u64, chunk: u64) -> Vec<(u64, u64)> {
+    let last = prompt.div_ceil(chunk);
+    let others = (1..rows as u64).map(|number| {
+        let at = last.saturating_sub(SHARED_STEPS + rows as u64 - 1 - number);
+        // Stops one chunk after the long row, and not at the same position as its neighbours.
+        let length = ((last - at + 1) * chunk).saturating_sub(number);
+        (at, length.min(prompt).max(1))
+    });
+    std::iter::once((0, prompt)).chain(others).collect()
+}
 
 /// The loaded, warm and idle model, and the table that grows.
 struct Bench {
@@ -424,74 +450,154 @@ impl Bench {
         Ok(())
     }
     fn record(&mut self, rows: usize, positions: u64) -> Result<(), String> {
-        let peak = self.observe(rows, positions)?;
-        for kind in KINDS {
-            let after = rows - usize::from(kind == "remove");
-            let new = Point {
-                kind: kind.into(),
-                rows: after,
-                positions: if after == 0 { 0 } else { positions },
-                chunk_tokens: self.chunk,
-                peak,
-                observed: 0,
-            };
-            if let Some(old) = self.points.iter_mut().find(|q| {
-                q.kind == new.kind
-                    && q.rows == new.rows
-                    && q.positions == new.positions
-                    && q.chunk_tokens == new.chunk_tokens
-            }) {
-                old.peak = old.peak.max(peak);
-            } else {
-                self.points.push(new);
+        let peaks = match self.observe(rows, positions) {
+            Ok(peaks) => peaks,
+            // This size does not fit. Smaller ones and other numbers of rows still may.
+            Err(e) if crate::engine::out_of_memory(&e) && self.device.is_alive() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for (kind, peak) in peaks {
+            // A removal is priced by the rows that stay.
+            match (kind, rows - 1) {
+                ("remove", 0) => self.note(kind, 0, 0, peak),
+                ("remove", left) => self.note(kind, left, positions, peak),
+                _ => self.note(kind, rows, positions, peak),
             }
         }
         self.save()
     }
-    /// Run one group of this size to its first replies and leave the device idle again.
-    fn observe(&mut self, rows: usize, positions: u64) -> Result<u64, String> {
-        let device = &mut self.device;
-        let prompt: Vec<_> = self
-            .prompt
-            .iter()
-            .copied()
-            .cycle()
-            .take((positions - 4) as usize)
-            .collect();
-        let mut temporary = 0;
-        let mut before = device.memory().0;
-        let mut sample = |d: &Runtime| {
-            let [after, _, _, peak] = d.measurements();
-            temporary = temporary.max(peak.saturating_sub(before.max(after)));
-            before = after;
+    fn note(&mut self, kind: &str, rows: usize, positions: u64, peak: u64) {
+        let new = Point {
+            kind: kind.into(),
+            rows,
+            positions,
+            chunk_tokens: self.chunk,
+            peak,
+            observed: 0,
         };
-        for i in 0..rows {
-            device.insert(0, i as u64, &prompt, 4)?;
-            sample(device);
+        if let Some(old) = self.points.iter_mut().find(|q| {
+            q.kind == new.kind
+                && q.rows == new.rows
+                && q.positions == new.positions
+                && q.chunk_tokens == new.chunk_tokens
+        }) {
+            old.peak = old.peak.max(peak);
+        } else {
+            self.points.push(new);
         }
-        let mut decoded = 0;
-        for _ in 0..positions.saturating_mul(rows as u64) {
-            let out = device.step(0, self.chunk)?;
-            sample(device);
-            decoded += out.iter().filter(|a| !a.tokens.is_empty()).count();
-            if decoded >= rows {
-                break;
+    }
+    /// Run one group of this size and leave the device idle again. Gives the highest temporary
+    /// memory of each operation, measured with all rows present.
+    fn observe(&mut self, rows: usize, positions: u64) -> Result<Peaks, String> {
+        let (block, context) = (self.grain(), self.device.context());
+        let lead = if self.device.cells().is_some() {
+            REPLY
+        } else {
+            LEAD
+        };
+        // Entering the block after the last one needs a little more than this size ever will.
+        // Where the context ends first, a second pass enters the last block instead.
+        let first = positions.saturating_sub(lead);
+        let mut prompts = vec![first];
+        if first + REPLY > context {
+            prompts.push(positions.saturating_sub(block + LEAD));
+        }
+        let mut peaks = Peaks::new();
+        for prompt in prompts.into_iter().filter(|&n| n > 0) {
+            let done = self.run_group(rows, prompt, context, &mut peaks);
+            let ids: Vec<_> = (0..rows as u64).collect();
+            let _ = self.device.destroy(0, &ids);
+            self.device.release_unused()?;
+            done?;
+        }
+        Ok(peaks)
+    }
+    fn run_group(
+        &mut self,
+        rows: usize,
+        prompt: u64,
+        context: u64,
+        peaks: &mut Peaks,
+    ) -> Result<(), String> {
+        let (device, chunk, text) = (&mut self.device, self.chunk, &self.prompt);
+        let mut before = device.memory().0;
+        // The highest of all operations since the last note, as each one starts a new peak.
+        let mut highest = 0;
+        let mut note = |device: &Runtime, highest: &mut u64, kinds: &[&'static str]| {
+            let after = device.memory().0;
+            let temporary = highest.saturating_sub(before.max(after));
+            for &kind in kinds {
+                let peak = peaks.entry(kind).or_insert(0);
+                *peak = temporary.max(*peak);
+            }
+            (before, *highest) = (after, 0);
+        };
+        let reply = REPLY.min(context - prompt);
+        let mut joins = joins(rows, prompt, chunk);
+        let mut left = BTreeMap::<u64, u64>::new();
+        let (mut finishing, mut ended, mut step, mut written) = (false, false, 0, 0);
+        while !ended {
+            let mut joined = false;
+            while left.len() < rows && joins[left.len()].0 <= step {
+                let id = left.len() as u64;
+                let length = joins[left.len()].1;
+                // The others write longer, so the long row leaves a group behind.
+                let limit = if id == 0 {
+                    reply
+                } else {
+                    (2 * REPLY).min(context - length)
+                };
+                let tokens = text.iter().copied().cycle();
+                let tokens: Vec<_> = tokens.take(length as usize).collect();
+                device.insert(0, id, &tokens, limit)?;
+                highest = highest.max(device.peak_seen());
+                left.insert(id, length);
+                joined = true;
+            }
+            let reading = left.values().any(|&n| n > 0);
+            let result = device.step(0, chunk)?;
+            highest = highest.max(device.peak_seen());
+            let mut finished = false;
+            for row in result {
+                let pending = left.get_mut(&row.id).ok_or("Unexpected row")?;
+                *pending = pending.saturating_sub(row.consumed);
+                finished |= row.consumed > 0 && *pending == 0;
+                if row.id == 0 {
+                    written += row.tokens.len();
+                    ended = row.finish.is_some();
+                }
+            }
+            if ended {
+                device.remove(0, 0)?;
+                highest = highest.max(device.peak_seen());
+            }
+            let mut kinds = vec![];
+            if left.len() == rows {
+                // A row starts to write in the step after its last prompt token.
+                kinds.push(if reading { "prefill" } else { "decode" });
+                kinds.extend(joined.then_some("join"));
+                kinds.extend((finished || finishing).then_some("finish_prefill"));
+                // The longest row costs most to take away, also when it is canceled.
+                kinds.extend(ended.then_some("remove"));
+            }
+            note(device, &mut highest, &kinds);
+            finishing = finished;
+            step += 1;
+            if written == REMOVE_AFTER && rows > 1 {
+                let id = rows as u64 - 1;
+                device.remove(0, id)?;
+                highest = highest.max(device.peak_seen());
+                // Some of the work waits until the group runs again.
+                device.step(0, chunk)?;
+                highest = highest.max(device.peak_seen());
+                note(device, &mut highest, &["remove"]);
+                // It joins again in the next step.
+                joins[rows - 1] = (step, prompt.min(chunk));
+                left.remove(&id);
+                written += 1;
             }
         }
-        if decoded < rows {
-            return Err("Calibration did not reach decode".into());
-        }
-        device.remove(0, 0)?;
-        sample(device);
-        if rows > 1 {
-            device.step(0, self.chunk)?;
-            sample(device);
-        }
-        for i in 1..rows {
-            device.remove(0, i as u64)?;
-        }
-        device.release_unused()?;
-        Ok(temporary)
+        Ok(())
     }
     fn save(&self) -> Result<(), String> {
         let bytes = serde_json::to_vec(&json!({

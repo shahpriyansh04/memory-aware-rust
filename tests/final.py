@@ -2,9 +2,9 @@
 
 Without a name, this shows all of them and starts nothing:
 
-    uv run --project ../memory-aware --extra mlx python tests/final.py
+    uv run --project ../memory-aware --extra mlx --extra llamacpp python tests/final.py
 
-    uv run --project ../memory-aware --extra mlx python tests/final.py g1_uniform
+    uv run --project ../memory-aware --extra mlx --extra llamacpp python tests/final.py g1_uniform
 
 Names, options, traces, limits and judges are those of `python -m bench.final`. Only the system
 under test is another one. Results are in bench-results/final of this repository.
@@ -21,7 +21,7 @@ import sys
 
 import rust_engine as rust
 
-COMMAND = "uv run --project ../memory-aware --extra mlx python tests/final.py"
+COMMAND = "uv run --project ../memory-aware --extra mlx --extra llamacpp python tests/final.py"
 TINY = "--tiny"
 OUT = rust.ROOT / "bench-results" / "final"
 
@@ -59,7 +59,7 @@ def connect(runner, tiny):
     """Replace the Python engine and service in every part. Nothing else is changed."""
     from bench import environment, runner as benchmark
     from bench.final import (
-        correctness, g2_service, g3_platforms, g4_decisions, g4_endurance, memory, part, pressure,
+        clients, correctness, g2_service, g3_platforms, g4_decisions, g4_endurance, memory, part, pressure,
         requirements, units)
 
     benchmark.run_in_process = rust.run_in_process(benchmark.run_in_process)
@@ -91,6 +91,8 @@ def connect(runner, tiny):
     version = rust.code_version(environment.code_version)
     for module in (environment, benchmark, requirements, g3_platforms, g4_decisions, g4_endurance):
         module.code_version = version
+    # The record of the two real clients is about the Rust service too.
+    clients.code_version, clients.same_program = version, rust.same_program
     part.same_program = rust.same_program
     settings = runner.load_settings
     runner.load_settings = lambda: replace(

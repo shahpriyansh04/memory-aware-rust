@@ -41,7 +41,8 @@ AT_ONCE = 3
 
 def pytest(paths, name, *options, **extra):
     environment = {k: v for k, v in os.environ.items() if not k.startswith("ENGINE_")}
-    environment |= {"PYTHONPATH": str(rust.ROOT / "tests"), "PYTEST_PLUGINS": "rust_service"}
+    environment |= {"PYTHONPATH": str(rust.ROOT / "tests"), "PYTEST_PLUGINS": "rust_service",
+                    "RUST_SUITE": "1"}
     with (OUT / f"{name}.log").open("w", encoding="utf-8") as log:
         code = subprocess.run(
             [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--tb=short", *options,

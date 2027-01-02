@@ -33,7 +33,15 @@ pub fn available() -> Option<u64> {
     let m = status()?;
     Some(m.ullAvailPhys.min(m.ullAvailPageFile))
 }
-pub fn footprint() -> Option<u64> {
+pub fn footprint(pid: u32) -> Option<u64> {
+    // SAFETY: own and close the handle returned by Windows.
+    let process = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        OwnedHandle::from_raw_handle(handle)
+    };
     let mut info = PROCESS_MEMORY_COUNTERS_EX {
         cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
         ..Default::default()
@@ -41,7 +49,7 @@ pub fn footprint() -> Option<u64> {
     // SAFETY: the extended structure has the same prefix as the base counters.
     (unsafe {
         K32GetProcessMemoryInfo(
-            GetCurrentProcess(),
+            process.as_raw_handle(),
             std::ptr::from_mut(&mut info).cast(),
             info.cb,
         )

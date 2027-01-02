@@ -73,6 +73,7 @@ pub struct Llama {
     cells: u64,
     active: u64,
     vocab: u64,
+    lost: bool,
 }
 impl Drop for Llama {
     fn drop(&mut self) {
@@ -82,18 +83,17 @@ impl Drop for Llama {
 }
 impl Llama {
     fn call<T: DeserializeOwned>(&mut self, args: Value) -> Result<T, String> {
-        writeln!(self.child.stdin.as_mut().unwrap(), "{args}").map_err(|e| e.to_string())?;
+        let sent = writeln!(self.child.stdin.as_mut().unwrap(), "{args}");
         let mut line = String::new();
-        self.output
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        if line.is_empty() {
+        if sent.is_err() || self.output.read_line(&mut line).is_err() || line.is_empty() {
+            self.lost = true;
             return Err(
                 "llama.cpp process stopped. Check LLAMA_PYTHON and llama-cpp-python 0.3.38.".into(),
             );
         }
         let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         if v["error"].is_string() {
+            self.lost |= v["error"] == "ConnectionError";
             return Err(format!("llama.cpp failed in {} ({})", args[0], v["error"]));
         }
         serde_json::from_value(v).map_err(|e| e.to_string())
@@ -122,6 +122,7 @@ impl Llama {
             bpt: 0,
             cells: 0,
             active: 0,
+            lost: false,
             vocab: 0,
         };
         let (context, bpt, vocab): (u64, u64, u64) = d.call(json!(["open", file]))?;
@@ -208,6 +209,9 @@ impl Llama {
 impl Backend for Llama {
     fn memory(&self) -> (u64, u64) {
         (self.active, 0)
+    }
+    fn is_alive(&self) -> bool {
+        !self.lost
     }
     fn insert(&mut self, g: u64, id: u64, p: &[u32], n: u64) -> Result<(), String> {
         self.add(g, id, p, n, (0., 1.), Stop::Never)
@@ -311,6 +315,13 @@ impl Runtime {
             Self::Llama(d) => d.bpt,
         }
     }
+    /// The process that holds the model.
+    pub fn process(&self) -> u32 {
+        match self {
+            Self::Mlx(d) => d.process(),
+            Self::Llama(d) => d.child.id(),
+        }
+    }
     pub fn measurements(&self) -> [u64; 4] {
         match self {
             Self::Mlx(d) => d.measurements(),
@@ -380,6 +391,27 @@ impl Backend for Runtime {
         match self {
             Self::Mlx(d) => d.memory(),
             Self::Llama(d) => d.memory(),
+        }
+    }
+    fn reusable(&self) -> u64 {
+        self.measurements()[2]
+    }
+    fn peak_seen(&self) -> u64 {
+        self.measurements()[3]
+    }
+    fn release_unused(&mut self) -> Result<(), String> {
+        Runtime::release_unused(self)
+    }
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Mlx(d) => d.is_alive(),
+            Self::Llama(d) => d.is_alive(),
+        }
+    }
+    fn destroy(&mut self, g: u64, ids: &[u64]) -> Result<(), String> {
+        match self {
+            Self::Mlx(d) => d.destroy(g, ids),
+            Self::Llama(d) => d.destroy(g, ids),
         }
     }
     fn insert(&mut self, g: u64, id: u64, p: &[u32], n: u64) -> Result<(), String> {
@@ -504,7 +536,10 @@ def run(op,*args):
         picks={}
         wanted={}
         def flush():
-            if L.llama_process(ctx,L.LLAMA_PROCESS_TYPE_DECODE,batch)!=0:raise RuntimeError()
+            status=L.llama_process(ctx,L.LLAMA_PROCESS_TYPE_DECODE,batch)
+            if status in (1,-2):raise MemoryError()
+            if status==-3:raise ConnectionError()
+            if status!=0:raise RuntimeError()
             for seq,index in wanted.items():
                 t=L.llama_sampler_sample(samplers[seq],ctx,index)
                 if not 0<=t<vocab_size:raise ValueError()

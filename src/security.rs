@@ -290,7 +290,16 @@ pub fn key_cli(dir: &Path, args: &[String]) -> Result<(), String> {
 }
 
 fn reject(status: StatusCode, code: &str, param: Option<&str>) -> Response {
-    (status,Json(json!({"error":{"code":code,"type":if status.is_server_error(){"server_error"}else{"invalid_request_error"},"message":"Request refused.","param":param}}))).into_response()
+    let kind = match status.as_u16() {
+        401 | 403 => "authentication_error",
+        500.. => "server_error",
+        _ => "invalid_request_error",
+    };
+    (
+        status,
+        Json(json!({"error":{"code":code,"type":kind,"message":"Request refused.","param":param}})),
+    )
+        .into_response()
 }
 pub async fn guard(
     State((keys, port)): State<(KeyStore, u16)>,
@@ -321,6 +330,14 @@ pub async fn guard(
         path,
         "/" | "/ui/style.css" | "/ui/app.js" | "/healthz" | "/readyz"
     ) {
+        return next.run(req).await;
+    }
+    // Only an address and a method that exist ask for a key. The router refuses the others.
+    let known = path == "/metrics" || path.starts_with("/api/") || path.starts_with("/v1/");
+    if req.method() == "HEAD" {
+        return reject(StatusCode::METHOD_NOT_ALLOWED, "invalid_request", None);
+    }
+    if !known || matches!(req.method().as_str(), "OPTIONS" | "TRACE") {
         return next.run(req).await;
     }
     let auth = headers

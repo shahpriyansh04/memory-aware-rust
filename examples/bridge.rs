@@ -115,6 +115,14 @@ enum Call {
         table: Calibration,
         shape: Shape,
     },
+    Learn {
+        table: Calibration,
+        shape: Shape,
+        pool: Pool,
+        reserved: u64,
+        active: u64,
+        peak: u64,
+    },
     ParseTable {
         text: String,
     },
@@ -254,6 +262,17 @@ fn run(call: Call) -> Result<Value, String> {
             temporary,
         } => json!([pool.peak(cache, temporary), pool.minimum(cache, temporary)]),
         Call::Transient { table, shape } => json!(table.transient(shape)),
+        Call::Learn {
+            mut table,
+            shape,
+            pool,
+            reserved,
+            active,
+            peak,
+        } => {
+            let seen = table.learn(shape, pool.base(reserved), active, peak);
+            json!([seen, table])
+        }
         Call::ParseTable { text } => json!(parse_table(text.as_bytes())?),
     })
 }

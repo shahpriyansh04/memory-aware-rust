@@ -145,7 +145,7 @@ On the operator page, inspect each worker, change the class of a waiting request
 `tests/final.py` runs the Python project's final tests against this engine. Without a test name it lists them. See the [guide](docs/final-tests.md).
 
 ```sh
-uv run --project ../memory-aware --extra mlx python tests/final.py
+uv run --project ../memory-aware --extra mlx --extra llamacpp python tests/final.py
 ```
 
 ## Packaging and acceptance

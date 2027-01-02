@@ -564,6 +564,65 @@ fn error(code: &str, id: &str) -> Response {
     }
     r
 }
+fn error_at(code: &str, id: &str, param: &str) -> Response {
+    let plain = error(code, id);
+    let mut body = envelope(code, id);
+    if !param.is_empty() {
+        body["error"]["param"] = json!(param);
+    }
+    (plain.status(), Json(body)).into_response()
+}
+/// JSON in which no object repeats a field, as two readers could then see different requests.
+struct Strict(Value);
+impl<'de> serde::Deserialize<'de> for Strict {
+    fn deserialize<D: serde::Deserializer<'de>>(source: D) -> Result<Self, D::Error> {
+        source.deserialize_any(StrictVisitor).map(Strict)
+    }
+}
+struct StrictVisitor;
+impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON without repeated fields")
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut list: A) -> Result<Value, A::Error> {
+        let mut out = vec![];
+        while let Some(Strict(v)) = list.next_element()? {
+            out.push(v);
+        }
+        Ok(out.into())
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = serde_json::Map::new();
+        while let Some((name, Strict(v))) = map.next_entry::<String, _>()? {
+            if out.insert(name, v).is_some() {
+                return Err(serde::de::Error::custom("a field is repeated"));
+            }
+        }
+        Ok(out.into())
+    }
+}
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/v1/models", get(models))
@@ -599,11 +658,15 @@ async fn chat(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     {
-        return error(BAD, "");
+        return error_at(BAD, "", "X-Request-ID");
     }
     let mut r = match execute(app.worker, user, h, req, &name).await {
         Ok(r) => r,
-        Err(code) => error(&code, &name),
+        Err(code) => match code.as_str() {
+            "model_not_found" => error_at(&code, &name, "model"),
+            "context_exceeded" => error_at(&code, &name, "max_tokens"),
+            _ => error(&code, &name),
+        },
     };
     r.headers_mut()
         .insert("x-request-id", name.parse().unwrap());
@@ -648,8 +711,14 @@ async fn execute(
     let bytes = axum::body::to_bytes(req.into_body(), worker.body_bytes)
         .await
         .map_err(|_| "body_too_large")?;
-    let v: Value = serde_json::from_slice(&bytes).map_err(|_| BAD)?;
-    let model = v["model"].as_str().ok_or(BAD)?;
+    let Strict(v) = serde_json::from_slice(&bytes).map_err(|_| BAD)?;
+    let Some(model) = v["model"].as_str() else {
+        return Ok(error_at(
+            BAD,
+            name,
+            if v.is_object() { "model" } else { "" },
+        ));
+    };
     let worker = worker.select(model).ok_or("model_not_found")?;
     match worker.state().as_str() {
         "ready" | "constrained" => (),

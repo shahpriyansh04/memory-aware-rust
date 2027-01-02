@@ -208,9 +208,7 @@ def padding_share(self, shape):
 
 
 def price(self, kind, rows, positions, chunk):
-    table = [[dict(kind=KINDS.get(p.kind, p.kind), rows=p.rows, chunk=p.chunk_tokens,
-                   positions=p.positions), p.peak] for p in self.points]
-    answer = call("transient", table=table, shape=dict(
+    answer = call("transient", table=as_table(self.points), shape=dict(
         kind=KINDS.get(kind, kind), rows=rows, chunk=chunk, positions=positions))
     if answer is None:
         raise UncalibratedShape(f"no calibration covers {kind} (table: {self.source})")
@@ -255,10 +253,32 @@ def read_table(data):
     return from_json(CalibrationTable, data)
 
 
-def learning(self, *measurements):
+def as_table(points):
+    return [[dict(kind=KINDS.get(p.kind, p.kind), rows=p.rows, chunk=p.chunk_tokens,
+                  positions=p.positions), p.peak] for p in points]
+
+
+def learning(self, op, facts, reserved, before, after):
+    """Rust compares the operation with its price. Python keeps the table between two calls."""
     if PYTHON_ENGINE:
-        return ORIGINAL["observe"](self, *measurements)
-    pytest.skip(NOT_IN_RUST + "learning prices while it serves")
+        return ORIGINAL["observe"](self, op, facts, reserved, before, after)
+    pool, rows = self.temporary_pool, op.after.rows
+    fact, points = facts[pool], self.calibration.points
+    seen, table = call(
+        "learn", table=as_table(points), reserved=reserved.get(pool, 0),
+        shape=dict(kind=KINDS.get(op.kind, op.kind), rows=len(rows), chunk=op.chunk_tokens,
+                   positions=max((r.positions for r in rows), default=0)),
+        pool=dict(baseline=fact.baseline, used=fact.in_use, live=fact.live_cache,
+                  budget=fact.budget),
+        active=max(before.active.get(pool, 0), after.active.get(pool, 0)),
+        peak=after.peak.get(pool, 0))
+    if seen is None:
+        raise UncalibratedShape(f"no calibration covers {op.kind}")
+    model = self
+    if seen["corrected"]:
+        raised = tuple(replace(p, peak=peak) for p, (_, peak) in zip(points, table, strict=True))
+        model = replace(self, calibration=replace(self.calibration, points=raised))
+    return memory_model.Observation(model, **seen)
 
 
 def plain(plan):

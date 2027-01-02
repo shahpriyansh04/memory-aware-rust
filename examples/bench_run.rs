@@ -99,11 +99,7 @@ impl Tap {
         self.operations += 1;
         if let Err(problem) = &result {
             eprintln!("{problem}");
-            let text = problem.to_lowercase();
-            if ["alloc", "out of memory", "insufficient memory"]
-                .iter()
-                .any(|part| text.contains(part))
-            {
+            if memory_aware::engine::out_of_memory(problem) {
                 self.allocation_failures += 1;
             }
         }
@@ -115,14 +111,27 @@ impl Tap {
         let text = self.device.decode(tokens);
         self.note(text)
     }
-    fn release_unused(&mut self) -> Result<(), String> {
-        let done = self.device.release_unused();
-        self.note(done)
-    }
 }
 impl Backend for Tap {
     fn memory(&self) -> (u64, u64) {
         self.device.memory()
+    }
+    fn reusable(&self) -> u64 {
+        self.device.reusable()
+    }
+    fn peak_seen(&self) -> u64 {
+        self.device.peak_seen()
+    }
+    fn release_unused(&mut self) -> Result<(), String> {
+        let done = self.device.release_unused();
+        self.note(done)
+    }
+    fn is_alive(&self) -> bool {
+        self.device.is_alive()
+    }
+    fn destroy(&mut self, g: u64, ids: &[u64]) -> Result<(), String> {
+        let done = self.device.destroy(g, ids);
+        self.note(done)
     }
     fn insert(&mut self, g: u64, id: u64, prompt: &[u32], reply: u64) -> Result<(), String> {
         let done = self.device.insert(g, id, prompt, reply);
@@ -223,11 +232,14 @@ fn replay(job: Replay) -> Result<Value, String> {
             }
         }
         let ms = (now * 1000.) as u64;
-        if trial || now >= beat_at {
+        let overrun = engine.pressure == Pressure::Normal && !engine.within_budget();
+        if trial || overrun || engine.needs_reading() || now >= beat_at {
             beat_at = now + READING_S;
-            let within = engine.preview_budget(engine.budget());
+            let within = engine.within_budget();
+            let failed = engine.take_allocation_failure();
+            let level = if failed { Pressure::Critical } else { native };
             let previous = engine.pressure;
-            engine.pressure = recovery.update(ms, Some(100), false, within, native, trial);
+            engine.pressure = recovery.update(ms, Some(100), false, within, level, trial);
             engine.pressure_sample(ms, Some(100), false);
             if native == Pressure::Critical {
                 engine.native_signal(ms);

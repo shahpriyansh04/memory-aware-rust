@@ -121,22 +121,29 @@ pub fn stop_process(pid: u32, grace_s: f64) -> io::Result<()> {
     }
 }
 pub fn footprint() -> Option<u64> {
+    footprint_of(std::process::id())
+}
+/// What one process of this user holds in memory.
+pub fn footprint_of(pid: u32) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         // proc_pid_rusage writes a V0 structure for flavor 0.
         let mut buf = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
         unsafe {
-            if libc::proc_pid_rusage(libc::getpid(), 0, buf.as_mut_ptr().cast()) == 0 {
+            if libc::proc_pid_rusage(pid as libc::pid_t, 0, buf.as_mut_ptr().cast()) == 0 {
                 return Some(buf.assume_init().ri_phys_footprint);
             }
         }
     }
     #[cfg(any(target_os = "linux", windows))]
     {
-        sensors::footprint()
+        sensors::footprint(pid)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
-    None
+    {
+        let _ = pid;
+        None
+    }
 }
 use std::{
     sync::{Arc, Mutex, mpsc},
@@ -254,8 +261,15 @@ impl Helper {
         let thread = thread::Builder::new()
             .name("pressure-heartbeat".into())
             .spawn(move || {
+                // Linux reports the stalls of a whole interval. The signal carries the time it
+                // began, so that stalls from before a cancellation never justify another one.
+                let covers = cfg!(target_os = "linux") && !estimated_pressure();
+                let mut began = start.elapsed().as_millis() as u64;
                 while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
-                    let signal = read().map(|level| (start.elapsed().as_millis() as u64, level));
+                    let now = start.elapsed().as_millis() as u64;
+                    let at = if covers { began } else { now };
+                    began = now;
+                    let signal = read().map(|level| (at, level));
                     *out.lock().unwrap() = signal;
                 }
             })?;
