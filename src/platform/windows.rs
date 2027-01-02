@@ -236,7 +236,7 @@ pub fn private(path: &Path, mode: &str) -> io::Result<File> {
 #[test]
 fn windows_native() {
     assert!(available().unwrap() <= total().unwrap());
-    assert!(footprint().unwrap() > 0);
+    assert!(footprint(std::process::id()).unwrap() > 0);
     assert!(pressure().is_some());
     let path = std::env::temp_dir().join(format!("engine-private-{}", std::process::id()));
     drop(private(&path, "new").unwrap());
