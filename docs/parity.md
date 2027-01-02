@@ -5,7 +5,7 @@ Reference revision `8ec59eddf25d4324756d9641ef9539ab88e1f149`. This review cover
 | Area | Rust implementation and verification | Remaining difference or verification |
 |---|---|---|
 | 01 Contracts | Build-time command and route registries, typed messages, length framing and discovery tests | The internal API uses Rust types. Cross-language worker interchange has limited coverage. |
-| 02 Scheduling | Weighted service classes, grouping, padding checks, bypass protection, admission and recovery tests | `tests/compare_policy.py` found the same decision in 30,000 random states. Rust prices a request at the highest cost of all operations, Python only at those still to come. This matters only for tables with separate costs. |
+| 02 Scheduling | Weighted service classes, grouping, padding checks, bypass protection, admission and recovery tests | `tests/compare_policy.py` found the same decision in 30,000 random states. |
 | 03 Memory | Dense and cell pricing, reservation lifetime, peak checks and calibration lookup | MLX uses dense caches. GGUF uses a cell pool alongside the unified memory budget. |
 | 04 MLX | Qwen2 loading, batched generation, row removal and tiny checkpoint tests | Model operations still call MLX-LM through Python. The Rust scheduler and HTTP server work without Python in fake mode. |
 | 05 Replay | Five workloads, saved arrivals, FIFO comparison and paired runs | Random generation differs. Replay the same resolved input for comparisons. |

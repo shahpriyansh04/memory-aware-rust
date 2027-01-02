@@ -2,7 +2,7 @@
 use crate::policy::Class;
 use axum::{
     Json,
-    extract::{Request, State},
+    extract::{MatchedPath, Request, State},
     http::StatusCode,
     middleware::Next,
     response::{IntoResponse, Response},
@@ -326,6 +326,9 @@ pub async fn guard(
         }
     }
     let path = req.uri().path();
+    if req.method() == "HEAD" {
+        return reject(StatusCode::METHOD_NOT_ALLOWED, "invalid_request", None);
+    }
     if matches!(
         path,
         "/" | "/ui/style.css" | "/ui/app.js" | "/healthz" | "/readyz"
@@ -333,10 +336,7 @@ pub async fn guard(
         return next.run(req).await;
     }
     // Only an address and a method that exist ask for a key. The router refuses the others.
-    let known = path == "/metrics" || path.starts_with("/api/") || path.starts_with("/v1/");
-    if req.method() == "HEAD" {
-        return reject(StatusCode::METHOD_NOT_ALLOWED, "invalid_request", None);
-    }
+    let known = req.extensions().get::<MatchedPath>().is_some();
     if !known || matches!(req.method().as_str(), "OPTIONS" | "TRACE") {
         return next.run(req).await;
     }

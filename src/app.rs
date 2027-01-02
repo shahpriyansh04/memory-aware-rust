@@ -83,11 +83,8 @@ pub fn router(app: App, keys: KeyStore, port: u16) -> Router {
         .merge(chat::routes())
         .merge(operator::router())
         .merge(crate::observability::routes())
-        .route(
-            "/healthz",
-            get(|| async { Json(json!({"status":"ok"})) }).head(no_method),
-        )
-        .route("/readyz", get(ready).head(no_method))
+        .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
+        .route("/readyz", get(ready))
         .fallback(|| async { failure(StatusCode::NOT_FOUND, "invalid_request") })
         .method_not_allowed_fallback(no_method)
         .layer(middleware::from_fn_with_state(

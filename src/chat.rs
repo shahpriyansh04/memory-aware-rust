@@ -366,16 +366,17 @@ fn flag(v: &Value) -> Checked<bool> {
         v.as_bool().ok_or(BAD)
     }
 }
-fn fields(v: &Value, names: &[&str]) -> Checked<()> {
-    if v.as_object()
-        .ok_or(BAD)?
-        .keys()
-        .all(|k| names.contains(&k.as_str()))
-    {
-        Ok(())
-    } else {
-        Err(UNSUP)
+/// Names the first unknown field, unless its name could be a misplaced prompt.
+fn fields_at(v: &Value, names: &[&str], param: &mut String) -> Checked<()> {
+    let object = v.as_object().ok_or(BAD)?;
+    let Some(name) = object.keys().find(|k| !names.contains(&k.as_str())) else {
+        return Ok(());
+    };
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    if (1..=64).contains(&name.len()) && name.bytes().all(plain) {
+        param.push_str(&format!(".{name}"));
     }
+    Err(UNSUP)
 }
 fn number(v: &Value, default: f64) -> Checked<f64> {
     if v.is_null() {
@@ -447,8 +448,9 @@ fn validate_at(v: &Value, param: &mut String) -> Checked<Validated> {
     }
     let mut messages = vec![];
     for (i, m) in items.iter().enumerate() {
+        *param = format!("messages[{i}]");
+        fields_at(m, &["role", "content"], param)?;
         *param = format!("messages[{i}].role");
-        fields(m, &["role", "content"])?;
         let role = m["role"].as_str().ok_or(BAD)?;
         if (i + 1 == items.len() && role != "user")
             || !(matches!(role, "user" | "assistant") || role == "system" && i == 0)
@@ -460,11 +462,15 @@ fn validate_at(v: &Value, param: &mut String) -> Checked<Validated> {
             Value::String(s) => s.clone(),
             Value::Array(parts) if !parts.is_empty() => {
                 let mut s = String::new();
-                for p in parts {
-                    fields(p, &["type", "text"])?;
-                    if p["type"] != "text" {
+                for (k, p) in parts.iter().enumerate() {
+                    *param = format!("messages[{i}].content[{k}]");
+                    let object = p.as_object().ok_or(BAD)?;
+                    if object.get("type").is_none_or(|t| t != "text") {
+                        param.push_str(".type");
                         return Err(UNSUP);
                     }
+                    fields_at(p, &["type", "text"], param)?;
+                    param.push_str(".text");
                     s.push_str(p["text"].as_str().ok_or(BAD)?)
                 }
                 s
@@ -526,7 +532,8 @@ fn validate_at(v: &Value, param: &mut String) -> Checked<Validated> {
     let stream = flag(&v["stream"])?;
     *param = "stream_options".into();
     if !v["stream_options"].is_null() {
-        fields(&v["stream_options"], &["include_usage"])?
+        fields_at(&v["stream_options"], &["include_usage"], param)?;
+        param.push_str(".include_usage");
     }
     Ok((
         messages,
@@ -691,11 +698,10 @@ async fn execute(
         .get("x-request-priority")
         .map(|v| v.to_str().unwrap_or(""))
         .unwrap_or("interactive");
-    let class = classes[classes
-        .iter()
-        .position(|c| *c == asked)
-        .ok_or(BAD)?
-        .max(classes.iter().position(|c| own == *c).ok_or(BAD)?)];
+    let Some(asked) = classes.iter().position(|c| *c == asked) else {
+        return Ok(error_at(BAD, name, "X-Request-Priority"));
+    };
+    let class = classes[asked.max(classes.iter().position(|c| own == *c).ok_or(BAD)?)];
     match worker.state().as_str() {
         "critical" => return Err("critical_pressure".into()),
         "draining" => return Err("draining".into()),

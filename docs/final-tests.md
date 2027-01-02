@@ -35,15 +35,21 @@ This runs the Python tests unchanged on Rust, in a few minutes, without a model 
 
 | Of 2,086 Python tests | |
 |---|---:|
-| passed on Rust | 286 |
+| passed on Rust | 295 |
 | failed | 0 |
-| different: Rust does it in another way or has no such part | 121 |
+| different: Rust does it in another way or has no such part | 101 |
 | elsewhere: needs macOS, Windows, a GPU, a real model or Docker | 125 |
-| Python only: tests a Python class and never calls Rust | 1,554 |
+| Python only: tests a Python class and never calls Rust | 1,565 |
 
-A test that passes without calling Rust counts as Python only, never as passed. `bench-results/suite/report.md` names each test that was not counted, with the reason. The Python-only tests build Python's own gateway, worker, settings and command line from parts, with stand-ins inside. They cannot be called on Rust. 57 service tests and `cargo test` cover the same areas in Rust, but less closely. Where a final test includes such tests, `cargo test` runs in their place.
+A test that passes without calling Rust counts as Python only, never as passed. `bench-results/suite/report.md` names each test that was not counted, with the reason. The Python-only tests build Python's own gateway, worker, settings and command line from parts, with stand-ins inside. They cannot be called on Rust. 52 service tests and `cargo test` cover the same areas in Rust, but less closely. Where a final test includes such tests, `cargo test` runs in their place.
 
-Known gaps in Rust: it does not raise measured costs while it serves, a failed device step ends all requests instead of one group, and llama.cpp runs on the CPU only. While the first one is open, `g3_platforms` reports "not tested", not "passed".
+## Where Rust still differs
+
+- llama.cpp runs on the CPU only.
+- `g1_*`: the simple queue is the one of Rust, as it shares the engine with the system under test. MLX-LM is the same program for both projects, so compare results across projects through it.
+- `g2_service` and parts of `g3_platforms` and `correctness` run `cargo test` in place of Python tests of Python classes. Rust has far fewer of them.
+- The warm-up prompt is another one. It runs before anything is measured.
+- Error texts, exit codes of some commands and a few diagnostics differ. Status codes, error types and the named field were the same for 43 of 44 wrong and right API requests. Only `/v1/models/` is not redirected.
 
 Two shorter checks need no model and no Mac:
 
