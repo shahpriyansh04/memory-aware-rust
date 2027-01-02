@@ -22,6 +22,9 @@ pub struct App {
 fn failure(status: StatusCode, code: &str) -> Response {
     (status,Json(json!({"error":{"code":code,"message":"Request unavailable","param":null,"type":"invalid_request_error"}}))).into_response()
 }
+async fn no_method() -> Response {
+    failure(StatusCode::METHOD_NOT_ALLOWED, "invalid_request")
+}
 async fn ready(State(app): State<App>) -> Response {
     let state = app.worker.state();
     let code = match state.as_str() {
@@ -83,9 +86,7 @@ pub fn router(app: App, keys: KeyStore, port: u16) -> Router {
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/readyz", get(ready))
         .fallback(|| async { failure(StatusCode::NOT_FOUND, "invalid_request") })
-        .method_not_allowed_fallback(|| async {
-            failure(StatusCode::METHOD_NOT_ALLOWED, "invalid_request")
-        })
+        .method_not_allowed_fallback(no_method)
         .layer(middleware::from_fn_with_state(
             (keys, port),
             security::guard,

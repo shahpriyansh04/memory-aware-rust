@@ -11,13 +11,15 @@ pub struct Pool {
     pub budget: u64,
 }
 impl Pool {
-    pub fn peak(self, cache: u64, temp: u64) -> u64 {
-        let margin = self.budget.div_ceil(10 * MIB).max(384) * MIB;
+    /// Memory in use once the reserved cache is full, without anything temporary.
+    pub fn base(self, cache: u64) -> u64 {
         self.baseline
             .saturating_add(cache)
             .max(self.used.saturating_add(cache.saturating_sub(self.live)))
-            .saturating_add(temp)
-            .saturating_add(margin)
+    }
+    pub fn peak(self, cache: u64, temp: u64) -> u64 {
+        let margin = self.budget.div_ceil(10 * MIB).max(384) * MIB;
+        self.base(cache).saturating_add(temp).saturating_add(margin)
     }
     pub fn minimum(self, cache: u64, temp: u64) -> u64 {
         let mib = self
@@ -107,22 +109,36 @@ impl Calibration {
         let mib = (bytes as u128 * 6).div_ceil((5 * MIB) as u128);
         Some((mib as u64).max(256).saturating_mul(MIB))
     }
-    /// Raise every covering estimate if a spike exceeds the approved prediction.
-    pub fn observe(&mut self, shape: Shape, base: u64, measured_peak: u64) -> bool {
-        let bytes = measured_peak.saturating_sub(base);
-        if self
-            .transient(shape)
-            .is_none_or(|predicted| bytes <= predicted)
-        {
-            return false;
-        }
-        for (s, estimate) in &mut self.0 {
-            if s.covers(shape) {
-                *estimate = (*estimate).max(bytes)
+    /// Compare a finished operation with its price. After a low estimate, this size and every
+    /// larger one cost at least what was measured. `base` is the memory it was approved with,
+    /// `active` the higher of the bytes in use before and after it.
+    pub fn learn(&mut self, shape: Shape, base: u64, active: u64, peak: u64) -> Option<Learned> {
+        let price = self.transient(shape)?;
+        let predicted = base.saturating_add(price);
+        // Memory that was in use anyway is not temporary.
+        let temporary = peak.saturating_sub(base.min(active));
+        let corrected = peak > predicted || temporary > price;
+        if corrected {
+            for (covering, estimate) in &mut self.0 {
+                if covering.covers(shape) {
+                    *estimate = (*estimate).max(temporary)
+                }
             }
         }
-        true
+        Some(Learned {
+            predicted,
+            measured: peak,
+            temporary,
+            corrected,
+        })
     }
+}
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub struct Learned {
+    pub predicted: u64,
+    pub measured: u64,
+    pub temporary: u64,
+    pub corrected: bool,
 }
 
 /// The device owner holds this ledger across async cleanup. Tokens cannot be
@@ -232,7 +248,13 @@ mod tests {
         let mut t = Calibration(vec![(wide, 300 * MIB), (shape, 100 * MIB)]);
         assert_eq!(t.transient(shape), Some(256 * MIB));
         assert_eq!(t.transient(wide), Some(360 * MIB));
-        assert!(t.observe(shape, 100 * MIB, 500 * MIB));
+        let seen = t.learn(shape, 100 * MIB, 100 * MIB, 500 * MIB).unwrap();
+        assert!(seen.corrected && seen.temporary == 400 * MIB);
+        assert!(
+            !t.learn(shape, 100 * MIB, 100 * MIB, 500 * MIB)
+                .unwrap()
+                .corrected
+        );
         assert_eq!(t.transient(wide), Some(480 * MIB));
         assert_eq!(t.transient(Shape { rows: 3, ..shape }), None);
     }

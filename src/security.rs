@@ -2,7 +2,7 @@
 use crate::policy::Class;
 use axum::{
     Json,
-    extract::{Request, State},
+    extract::{MatchedPath, Request, State},
     http::StatusCode,
     middleware::Next,
     response::{IntoResponse, Response},
@@ -56,7 +56,7 @@ use crate::platform::windows::private;
 fn private(_: &Path, _: &str) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
-fn locked(path: &Path) -> Result<File, String> {
+fn private_parent(path: &Path) -> Result<&Path, String> {
     let dir = parent(path);
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -74,6 +74,10 @@ fn locked(path: &Path) -> Result<File, String> {
             return Err(PRIVATE.into());
         }
     }
+    Ok(dir)
+}
+fn locked(path: &Path) -> Result<File, String> {
+    let dir = private_parent(path)?;
     let file = private(&dir.join(".engine.lock"), "lock").map_err(|_| PRIVATE)?;
     file.lock().map_err(|_| PRIVATE)?;
     Ok(file)
@@ -92,6 +96,17 @@ fn atomic(path: &Path, data: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(tmp);
     }
     result.map_err(|_| PRIVATE.to_string())
+}
+/// Replace a file that only this user can read. Links are refused, not followed.
+pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
+    private_parent(path)?;
+    if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        return Err(PRIVATE.into());
+    }
+    atomic(path, data)
+}
+pub fn is_private(path: &Path) -> bool {
+    private(path, "read").is_ok()
 }
 #[derive(Clone, Debug)]
 pub struct Principal {
@@ -275,7 +290,16 @@ pub fn key_cli(dir: &Path, args: &[String]) -> Result<(), String> {
 }
 
 fn reject(status: StatusCode, code: &str, param: Option<&str>) -> Response {
-    (status,Json(json!({"error":{"code":code,"type":if status.is_server_error(){"server_error"}else{"invalid_request_error"},"message":"Request refused.","param":param}}))).into_response()
+    let kind = match status.as_u16() {
+        401 | 403 => "authentication_error",
+        500.. => "server_error",
+        _ => "invalid_request_error",
+    };
+    (
+        status,
+        Json(json!({"error":{"code":code,"type":kind,"message":"Request refused.","param":param}})),
+    )
+        .into_response()
 }
 pub async fn guard(
     State((keys, port)): State<(KeyStore, u16)>,
@@ -302,10 +326,18 @@ pub async fn guard(
         }
     }
     let path = req.uri().path();
+    if req.method() == "HEAD" {
+        return reject(StatusCode::METHOD_NOT_ALLOWED, "invalid_request", None);
+    }
     if matches!(
         path,
         "/" | "/ui/style.css" | "/ui/app.js" | "/healthz" | "/readyz"
     ) {
+        return next.run(req).await;
+    }
+    // Only an address and a method that exist ask for a key. The router refuses the others.
+    let known = req.extensions().get::<MatchedPath>().is_some();
+    if !known || matches!(req.method().as_str(), "OPTIONS" | "TRACE") {
         return next.run(req).await;
     }
     let auth = headers

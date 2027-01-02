@@ -80,23 +80,70 @@ pub fn stop(child: &mut Child) -> io::Result<()> {
     child.wait()?;
     Ok(())
 }
+/// Ask a process to stop, then force it after `grace_s` seconds. One that is gone is fine.
+/// Windows has no such question for a program without a window, so there it is forced at once.
+pub fn stop_process(pid: u32, grace_s: f64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&pid| pid > 1)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        // SAFETY: kill takes two numbers. A positive one names a single process.
+        let send = |signal| match unsafe { libc::kill(pid, signal) } {
+            0 => Ok(true),
+            _ => match io::Error::last_os_error() {
+                e if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+                e => Err(e),
+            },
+        };
+        let end = Instant::now() + std::time::Duration::from_secs_f64(grace_s.clamp(0., 3600.));
+        if !send(libc::SIGTERM)? {
+            return Ok(());
+        }
+        while Instant::now() < end {
+            if !send(0)? {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        send(libc::SIGKILL).map(|_| ())
+    }
+    #[cfg(windows)]
+    {
+        let _ = grace_s;
+        windows::end(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, grace_s);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
 pub fn footprint() -> Option<u64> {
+    footprint_of(std::process::id())
+}
+/// What one process of this user holds in memory.
+pub fn footprint_of(pid: u32) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         // proc_pid_rusage writes a V0 structure for flavor 0.
         let mut buf = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
         unsafe {
-            if libc::proc_pid_rusage(libc::getpid(), 0, buf.as_mut_ptr().cast()) == 0 {
+            if libc::proc_pid_rusage(pid as libc::pid_t, 0, buf.as_mut_ptr().cast()) == 0 {
                 return Some(buf.assume_init().ri_phys_footprint);
             }
         }
     }
     #[cfg(any(target_os = "linux", windows))]
     {
-        sensors::footprint()
+        sensors::footprint(pid)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
-    None
+    {
+        let _ = pid;
+        None
+    }
 }
 use std::{
     sync::{Arc, Mutex, mpsc},
@@ -214,8 +261,15 @@ impl Helper {
         let thread = thread::Builder::new()
             .name("pressure-heartbeat".into())
             .spawn(move || {
+                // Linux reports the stalls of a whole interval. The signal carries the time it
+                // began, so that stalls from before a cancellation never justify another one.
+                let covers = cfg!(target_os = "linux") && !estimated_pressure();
+                let mut began = start.elapsed().as_millis() as u64;
                 while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
-                    let signal = read().map(|level| (start.elapsed().as_millis() as u64, level));
+                    let now = start.elapsed().as_millis() as u64;
+                    let at = if covers { began } else { now };
+                    began = now;
+                    let signal = read().map(|level| (at, level));
                     *out.lock().unwrap() = signal;
                 }
             })?;

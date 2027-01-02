@@ -1,4 +1,5 @@
 //! Token-level engine. Only the owner of Engine may touch its backend.
+use crate::memory::{Kind, Shape};
 use crate::policy::{self, Class, Config, Group, Pressure, Row};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -14,9 +15,47 @@ pub trait Backend {
     fn insert(&mut self, group: u64, id: u64, prompt: &[u32], reply: u64) -> Result<(), String>;
     fn step(&mut self, group: u64, chunk: u64) -> Result<Vec<Advance>, String>;
     fn remove(&mut self, group: u64, id: u64) -> Result<(), String>;
+    /// Bytes in use and, as a part of them, bytes of cache that rows hold.
     fn memory(&self) -> (u64, u64) {
         (0, 0)
     }
+    /// Freed buffers that the library keeps. No other program can have them.
+    fn reusable(&self) -> u64 {
+        0
+    }
+    /// Highest bytes in use during the last operation.
+    fn peak_seen(&self) -> u64 {
+        self.memory().0
+    }
+    fn release_unused(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// False once the device has failed for good, so that no group can go on.
+    fn is_alive(&self) -> bool {
+        true
+    }
+    /// Give up a group, also one whose last operation failed.
+    fn destroy(&mut self, group: u64, ids: &[u64]) -> Result<(), String> {
+        ids.iter().try_for_each(|&id| self.remove(group, id))
+    }
+}
+
+/// Whether the text of a failure says that memory ran out.
+pub fn out_of_memory(problem: &str) -> bool {
+    let text = problem.to_lowercase();
+    [
+        "memoryerror",
+        "alloc",
+        "out of memory",
+        "insufficient memory",
+    ]
+    .iter()
+    .any(|part| text.contains(part))
+}
+/// The device refused a row before it did any work, so nothing has changed there.
+fn is_refusal(problem: &str) -> bool {
+    let text = problem.to_lowercase();
+    text.contains("capacity") || text.starts_with("invalid ")
 }
 
 #[derive(Default)]
@@ -25,20 +64,48 @@ pub struct Fake {
     pub fail_next: bool,
     pub spike: u64,
     pub script: Vec<u32>,
+    /// Size of a cache position. With zero, rows take no memory.
+    pub bytes_per_token: u64,
+    positions: BTreeMap<(u64, u64), u64>,
+    pooled: u64,
+}
+impl Fake {
+    fn live(&self) -> u64 {
+        let mut groups = BTreeMap::<u64, (u64, u64)>::new();
+        for (&(group, _), &positions) in &self.positions {
+            let (rows, longest) = groups.entry(group).or_default();
+            *rows += 1;
+            *longest = (*longest).max(positions.div_ceil(256) * 256);
+        }
+        let positions: u64 = groups.values().map(|(rows, longest)| rows * longest).sum();
+        positions * self.bytes_per_token
+    }
 }
 impl Backend for Fake {
     fn memory(&self) -> (u64, u64) {
-        (self.spike, 0)
+        let live = self.live();
+        (self.spike + live, live)
+    }
+    fn reusable(&self) -> u64 {
+        self.pooled
+    }
+    fn release_unused(&mut self) -> Result<(), String> {
+        self.pooled = 0;
+        Ok(())
     }
     fn insert(&mut self, g: u64, id: u64, p: &[u32], reply: u64) -> Result<(), String> {
         if self.rows.contains_key(&(g, id)) {
             return Err("duplicate".into());
         }
         self.rows.insert((g, id), (p.len() as u64, reply, 0));
+        self.positions.insert((g, id), 0);
         Ok(())
     }
     fn remove(&mut self, g: u64, id: u64) -> Result<(), String> {
         self.rows.remove(&(g, id)).ok_or("missing row")?;
+        let before = self.live();
+        self.positions.remove(&(g, id));
+        self.pooled += before - self.live();
         Ok(())
     }
     fn step(&mut self, g: u64, mut chunk: u64) -> Result<Vec<Advance>, String> {
@@ -73,6 +140,7 @@ impl Backend for Fake {
                     a.finish = Some("length".into())
                 }
             }
+            *self.positions.entry((g, id)).or_default() += a.consumed + a.tokens.len() as u64;
             out.push(a);
         }
         Ok(out)
@@ -137,11 +205,21 @@ struct Job {
 
 /// First-victim delay across workers, then at most one cancellation per
 /// fresh critical observation. All timestamps use the engine's monotonic clock.
+#[derive(Clone, Copy)]
+struct Before {
+    pool: crate::memory::Pool,
+    reserved: u64,
+    active: u64,
+}
 #[derive(Default)]
 struct Relief {
     order: u8,
     started: Option<u64>,
     last_victim: Option<u64>,
+    /// When unused buffers were given back because pressure turned critical.
+    freed: Option<u64>,
+    /// The reading at which running rows first had no step that fits.
+    stalled: Option<u64>,
     sample: Option<u64>,
     native: Option<u64>,
     available: Option<u8>,
@@ -151,6 +229,7 @@ impl Relief {
     fn reset(&mut self) {
         self.started = None;
         self.last_victim = None;
+        self.freed = None;
         self.allocation_failed = false;
     }
     fn permitted(&mut self, now: u64, over_budget: bool) -> bool {
@@ -162,14 +241,15 @@ impl Relief {
             self.sample.is_some_and(|at| at > t)
                 && (self.available.is_some_and(|a| a < 8) || self.native.is_none_or(|at| at > t))
         };
-        if let Some(t) = self.last_victim {
-            if !self.allocation_failed
-                && (now.saturating_sub(t) < 250
-                    || (!fresh_since(t) && now.saturating_sub(t) < 2000))
-            {
-                return false;
-            }
-        } else if self.order > 0
+        // Memory was just given back, so an older reading no longer justifies a victim.
+        if let Some(t) = self.last_victim.max(self.freed)
+            && !self.allocation_failed
+            && (now.saturating_sub(t) < 250 || (!fresh_since(t) && now.saturating_sub(t) < 2000))
+        {
+            return false;
+        }
+        if self.last_victim.is_none()
+            && self.order > 0
             && !urgent
             && (now.saturating_sub(start) < u64::from(self.order) * 500 || !fresh_since(start))
         {
@@ -191,9 +271,11 @@ pub struct Engine<B> {
     groups: Vec<Group>,
     cursor: usize,
     turn: u64,
+    overhead: u64,
+    allocation_failed: bool,
     jobs: HashMap<u64, Job>,
     notifications: Vec<Event>,
-    paused: std::collections::HashSet<u64>,
+    admissions: u64,
     ledger: crate::memory::Ledger,
     reservations: HashMap<u64, crate::memory::Reservation>,
     reasons: BTreeMap<u64, policy::Reason>,
@@ -203,6 +285,8 @@ pub struct Engine<B> {
 impl<B: Backend> Engine<B> {
     pub fn new(backend: B, cfg: Config) -> Self {
         Self {
+            overhead: 0,
+            allocation_failed: false,
             backend,
             cfg,
             pressure: Pressure::Normal,
@@ -214,7 +298,7 @@ impl<B: Backend> Engine<B> {
             turn: 0,
             jobs: HashMap::new(),
             notifications: vec![],
-            paused: Default::default(),
+            admissions: 0,
             ledger: Default::default(),
             reservations: Default::default(),
             reasons: Default::default(),
@@ -232,7 +316,7 @@ impl<B: Backend> Engine<B> {
         self.jobs.get(&id).map(|j| j.client.as_str())
     }
     pub fn paused(&self, g: u64) -> bool {
-        self.paused.contains(&g)
+        self.groups.iter().any(|x| x.id == g && x.paused)
     }
     pub fn layout(&self) -> crate::memory::Layout {
         self.cfg.layout()
@@ -260,8 +344,53 @@ impl<B: Backend> Engine<B> {
         }
         self.relief.allocation_failed |= allocation_failed;
     }
+    /// Unused buffers were given back. The next reading shows whether that was enough.
+    pub fn relieved(&mut self, now: u64) {
+        self.relief.freed = Some(now)
+    }
+    /// Running rows wait but no step fits. If the next reading finds the same, treat it as a
+    /// failed allocation, so that a victim makes room. Otherwise they would wait forever.
+    fn check_stall(&mut self, stuck: bool) {
+        let sample = self.relief.sample;
+        if !stuck {
+            self.relief.stalled = None;
+        } else if self.relief.stalled.is_none() {
+            self.relief.stalled = sample;
+        } else if sample > self.relief.stalled {
+            self.relief.stalled = None;
+            self.relief.allocation_failed = true;
+            self.allocation_failed = true;
+            self.pressure = Pressure::Critical;
+        }
+    }
     pub fn native_signal(&mut self, at: u64) {
         self.relief.native = Some(at)
+    }
+    /// Memory ran out since the last call. The next reading then counts as critical.
+    pub fn take_allocation_failure(&mut self) -> bool {
+        std::mem::take(&mut self.allocation_failed)
+    }
+    /// An allocation failed, so memory should be read again at once.
+    pub fn needs_reading(&self) -> bool {
+        self.allocation_failed
+    }
+    /// The device has failed for good.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+    /// What the processes of this worker hold beside the memory that the library counts.
+    pub fn note_footprint(&mut self, bytes: u64) {
+        let (used, _) = self.backend.memory();
+        self.overhead = bytes.saturating_sub(used + self.backend.reusable());
+    }
+    pub fn set_baseline(&mut self) {
+        self.cfg.baseline = self.memory().0;
+    }
+    pub fn baseline(&self) -> u64 {
+        self.cfg.baseline
+    }
+    pub fn within_budget(&self) -> bool {
+        self.memory().0 <= self.cfg.budget
     }
     pub fn preview(&self, bytes: u64) -> policy::Preview {
         let (used, live) = self.memory();
@@ -320,15 +449,8 @@ impl<B: Backend> Engine<B> {
         true
     }
     pub fn pause_group(&mut self, group: u64, paused: bool) -> bool {
-        if !self.groups.iter().any(|g| g.id == group) {
-            return false;
-        }
-        if paused {
-            self.paused.insert(group);
-        } else {
-            self.paused.remove(&group);
-        }
-        true
+        let found = self.groups.iter_mut().find(|g| g.id == group);
+        found.map(|g| g.paused = paused).is_some()
     }
     pub fn reserved_positions(&self) -> u64 {
         self.ledger.reserved(crate::memory::Layout {
@@ -345,8 +467,52 @@ impl<B: Backend> Engine<B> {
     pub fn waiting(&self) -> &[Row] {
         &self.waiting
     }
+    /// Everything this worker holds, with reusable buffers and the rest of its processes.
+    /// More cache than was reserved means that some of it is not accounted for. Then none counts.
     pub fn memory(&self) -> (u64, u64) {
-        self.backend.memory()
+        let (used, live) = self.backend.memory();
+        let reserved = self
+            .reserved_positions()
+            .saturating_mul(self.cfg.bytes_per_token);
+        let used = used
+            .saturating_add(self.backend.reusable())
+            .saturating_add(self.overhead);
+        (used, if live <= reserved { live } else { 0 })
+    }
+    fn chunk(&self) -> u64 {
+        if self.pressure.level() == Pressure::Normal {
+            self.cfg.chunk
+        } else {
+            self.cfg.constrained_chunk
+        }
+    }
+    /// Measured before an operation, to compare its price with what it really took.
+    fn before(&self) -> Before {
+        let (used, live) = self.memory();
+        let reserved = self.reserved_positions();
+        Before {
+            pool: crate::memory::Pool {
+                baseline: self.cfg.baseline,
+                used,
+                live,
+                budget: self.cfg.budget,
+            },
+            reserved: self.cfg.cells.map_or(reserved, |_| 0) * self.cfg.bytes_per_token,
+            active: self.backend.memory().0,
+        }
+    }
+    fn learn(&mut self, kind: Kind, rows: usize, positions: u64, chunk: u64, before: Before) {
+        let (after, peak) = (self.backend.memory().0, self.backend.peak_seen());
+        if let Some(table) = self.cfg.calibration.as_mut().filter(|_| !self.fifo) {
+            let shape = Shape {
+                kind,
+                rows,
+                chunk,
+                positions,
+            };
+            let base = before.pool.base(before.reserved);
+            table.learn(shape, base, before.active.max(after), peak);
+        }
     }
     fn emit(&mut self, id: u64, kind: &str) {
         self.notifications.push(Event {
@@ -415,6 +581,8 @@ impl<B: Backend> Engine<B> {
             reply,
             arrival_ms: now_ms,
             bypasses: 0,
+            admitted: 0,
+            prompt_done: 0,
         });
         self.emit(id, "queued");
         Ok(())
@@ -432,25 +600,64 @@ impl<B: Backend> Engine<B> {
         }
     }
     fn finish(&mut self, id: u64, kind: &str) {
+        self.end(id, kind, false)
+    }
+    /// A failure that cost one group. The other groups go on, unless the device is gone.
+    fn lose(&mut self, g: u64, others: &[u64], problem: &str) {
+        eprintln!("group {g} was lost");
+        let rows = match self.groups.iter().position(|x| x.id == g) {
+            Some(i) => self.groups.remove(i).rows,
+            None => vec![],
+        };
+        let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
+        let held: Vec<_> = ids.iter().chain(others).copied().collect();
+        let _ = self.backend.destroy(g, &held);
+        let _ = self.backend.release_unused();
+        for id in ids {
+            self.jobs.remove(&id);
+            if let Some(reservation) = self.reservations.remove(&id) {
+                self.ledger.begin_release(&reservation);
+                self.ledger.finish_release(&reservation);
+            }
+            self.emit(id, "failed_device");
+        }
+        if !self.backend.is_alive() {
+            self.fail();
+        } else if out_of_memory(problem) {
+            self.allocation_failed = true;
+            self.pressure = Pressure::Critical;
+            self.relief.freed = self.relief.sample;
+        }
+    }
+    /// `by_itself` is true for a row that the device has ended, and not the engine.
+    fn end(&mut self, id: u64, kind: &str, by_itself: bool) {
         let Some(job) = self.jobs.remove(&id) else {
             return;
         };
         if let Some(g) = job.group {
+            let before = self.before();
             let reservation = self.reservations.remove(&id).expect("missing reservation");
             self.ledger.begin_release(&reservation);
-            if self.backend.remove(g, id).is_err() {
-                self.emit(id, "failed_device");
-                self.fail();
+            if let Err(problem) = self.backend.remove(g, id) {
+                self.ledger.finish_release(&reservation);
+                let group = self.groups.iter_mut().find(|x| x.id == g);
+                group.unwrap().rows.retain(|r| r.id != id);
+                self.emit(id, kind);
+                self.lose(g, &[id], &problem);
                 return;
             }
             self.ledger.finish_release(&reservation);
+            let left = self.groups.iter().find(|x| x.id == g).unwrap();
+            let left = left.rows.iter().filter(|r| r.id != id);
+            let (rows, longest) =
+                left.fold((0, 0), |(n, most), r| (n + 1, most.max(r.positions())));
+            if !by_itself && rows > 0 {
+                self.learn(Kind::Remove, rows, longest, self.chunk(), before);
+            }
             self.groups.retain_mut(|group| {
                 group.rows.retain(|r| r.id != id);
                 !group.rows.is_empty()
             });
-            if !self.groups.iter().any(|x| x.id == g) {
-                self.paused.remove(&g);
-            }
         } else {
             self.waiting.retain(|r| r.id != id)
         }
@@ -478,15 +685,26 @@ impl<B: Backend> Engine<B> {
         let Some(i) = self.waiting.iter().position(|r| r.id == id) else {
             return;
         };
-        let row = self.waiting.remove(i);
+        let mut row = self.waiting.remove(i);
+        self.admissions += 1;
+        row.admitted = self.admissions;
+        let before = self.before();
         let job = self.jobs.get_mut(&id).unwrap();
         let reservation = self
             .ledger
             .reserve(g, id, row.positions())
             .expect("duplicate reservation");
         self.reservations.insert(id, reservation);
-        if self.backend.insert(g, id, &job.prompt, row.reply).is_err() {
-            self.fail();
+        let inserted = self.backend.insert(g, id, &job.prompt, row.reply);
+        if let Err(problem) = &inserted
+            && self.backend.is_alive()
+            && is_refusal(problem)
+        {
+            let reservation = self.reservations.remove(&id).unwrap();
+            self.ledger.begin_release(&reservation);
+            self.ledger.finish_release(&reservation);
+            self.jobs.remove(&id);
+            self.emit(id, "failed_device");
             return;
         }
         job.group = Some(g);
@@ -497,7 +715,18 @@ impl<B: Backend> Engine<B> {
                 id: g,
                 rows: vec![row],
                 last_step: 0,
+                paused: false,
             })
+        }
+        if let Err(problem) = inserted {
+            self.lose(g, &[], &problem);
+            return;
+        }
+        let rows = &self.groups.iter().find(|x| x.id == g).unwrap().rows;
+        if rows.len() > 1 {
+            let longest = rows.iter().map(Row::positions).max().unwrap_or(0);
+            let rows = rows.len();
+            self.learn(Kind::Join, rows, longest, self.chunk(), before);
         }
         self.emit(id, "admitted")
     }
@@ -505,24 +734,38 @@ impl<B: Backend> Engine<B> {
         if self.pressure != Pressure::Critical || self.is_idle() {
             self.relief.reset();
         }
+        if !self.within_budget() && self.backend.reusable() > 0 {
+            let _ = self.backend.release_unused();
+        }
         if !self.is_idle() {
             self.dispatch(now_ms)
         }
         std::mem::take(&mut self.notifications)
     }
     fn dispatch(&mut self, now: u64) {
-        let (used, live) = self.backend.memory();
-        let d = policy::decide_with_deadline(
-            &self.cfg,
-            &self.groups,
-            &self.waiting,
-            self.cursor,
-            self.pressure,
-            used,
-            live,
-            now,
-            |row| self.jobs[&row.id].expires_at,
-        );
+        let (used, live) = self.memory();
+        let mut d = self.plan(used, live, now);
+        // Reusable buffers count as in use. Give them back if that lets more work run, or a
+        // request could wait forever for memory that only this engine can free.
+        let spare = self.backend.reusable();
+        let gain = |d: &policy::Decision| (d.admit.len(), d.next.map_or(0, |_| d.chunk));
+        let short = d.reasons.values().any(|reason| {
+            use policy::Reason::*;
+            matches!(reason, WaitMemory | WaitInteractiveReserve)
+        });
+        let slow = gain(&d).1 < self.chunk() && !self.groups.is_empty();
+        if spare > 0 && !self.fifo && (short || slow) {
+            let second = self.plan(used.saturating_sub(spare), live, now);
+            if gain(&second).0 > gain(&d).0 || gain(&second).1 > gain(&d).1 {
+                let _ = self.backend.release_unused();
+                let (now_used, now_live) = self.memory();
+                d = if (now_used, now_live) == (used.saturating_sub(spare), live) {
+                    second
+                } else {
+                    self.plan(now_used, now_live, now)
+                };
+            }
+        }
         self.reasons = d.reasons;
         for id in d.expires {
             self.finish(id, "expired")
@@ -543,7 +786,7 @@ impl<B: Backend> Engine<B> {
         }
         let next = if self.fifo {
             self.fill_fifo();
-            self.groups.first().map(|g| g.id)
+            self.groups.iter().find(|g| !g.paused).map(|g| g.id)
         } else {
             for (id, n) in d.bypasses {
                 if let Some(row) = self.waiting.iter_mut().find(|r| r.id == id) {
@@ -551,38 +794,46 @@ impl<B: Backend> Engine<B> {
                 }
             }
             for (id, g) in d.admit {
-                if !self.paused.contains(&g) {
-                    self.admit(id, g)
+                self.admit(id, g);
+                if self.allocation_failed || self.closed {
+                    return;
                 }
             }
             self.cursor = d.cursor;
             d.next
         };
+        self.check_stall(next.is_none() && self.groups.iter().any(|g| !g.paused));
         let Some(g) = next else { return };
-        let g = if self.paused.contains(&g) {
-            let Some(other) = self
-                .groups
-                .iter()
-                .filter(|x| !self.paused.contains(&x.id))
-                .min_by_key(|x| x.last_step)
-            else {
-                return;
-            };
-            other.id
-        } else {
-            g
-        };
         let Some(group) = self.groups.iter_mut().find(|x| x.id == g) else {
             return;
         };
         self.turn += 1;
         group.last_step = self.turn;
-        let Ok(out) = self.backend.step(g, d.chunk.max(1)) else {
-            self.fail();
-            return;
+        let kind = if group.rows.iter().any(|r| r.prompt_done < r.prompt) {
+            Kind::Prefill
+        } else {
+            Kind::Decode
+        };
+        let rows = group.rows.len();
+        let longest = group.rows.iter().map(Row::positions).max().unwrap_or(0);
+        let (before, chunk) = (self.before(), d.chunk.max(1));
+        let out = self.backend.step(g, chunk);
+        // Also learn from a failure, or the same plan would fail again.
+        if out.as_ref().err().is_none_or(|e| out_of_memory(e)) {
+            self.learn(kind, rows, longest, chunk, before);
+        }
+        let out = match out {
+            Ok(out) => out,
+            Err(problem) => {
+                self.lose(g, &[], &problem);
+                return;
+            }
         };
         for a in out {
             let id = a.id;
+            if self.groups.iter().all(|x| x.id != g) {
+                return; // The group was lost while a row of it ended.
+            }
             let Some(job) = self.jobs.get_mut(&id) else {
                 self.fail();
                 return;
@@ -593,6 +844,10 @@ impl<B: Backend> Engine<B> {
                 return;
             }
             job.remaining -= a.consumed;
+            let group = self.groups.iter_mut().find(|x| x.id == g);
+            if let Some(row) = group.and_then(|x| x.rows.iter_mut().find(|r| r.id == id)) {
+                row.prompt_done += a.consumed
+            }
             job.left -= n;
             let complete = job.left == 0;
             if a.consumed > 0 {
@@ -606,18 +861,31 @@ impl<B: Backend> Engine<B> {
                 })
             }
             if let Some(kind) = a.finish {
-                self.finish(id, &kind)
+                self.end(id, &kind, true)
             } else if complete {
                 self.finish(id, "length")
             }
         }
     }
+    fn plan(&self, used: u64, live: u64, now: u64) -> policy::Decision {
+        policy::decide_with_deadline(
+            &self.cfg,
+            &self.groups,
+            &self.waiting,
+            self.cursor,
+            self.pressure,
+            used,
+            live,
+            now,
+            |row| self.jobs[&row.id].expires_at,
+        )
+    }
     fn fill_fifo(&mut self) {
-        if self.paused.contains(&1) {
+        if self.paused(1) {
             return;
         }
         while let Some(row) = self.waiting.first() {
-            if !matches!(self.pressure, Pressure::Normal | Pressure::Trial)
+            if !(self.pressure == Pressure::Normal || self.pressure.is_trial())
                 || self.jobs.len() - self.waiting.len() >= self.cfg.max_active
             {
                 break;
@@ -627,16 +895,21 @@ impl<B: Backend> Engine<B> {
                 groups.push(Group {
                     id: 1,
                     last_step: 0,
+                    paused: false,
                     rows: vec![],
                 })
             }
             groups[0].rows.push(row.clone());
-            let (used, live) = self.backend.memory();
+            let (used, live) = self.memory();
             if !policy::fits(&self.cfg, &groups, used, live) {
-                break;
+                let _ = self.backend.release_unused();
+                let (used, live) = self.memory();
+                if !policy::fits(&self.cfg, &groups, used, live) {
+                    break;
+                }
             }
             self.admit(row.id, 1);
-            if self.pressure == Pressure::Trial {
+            if self.pressure.is_trial() {
                 break;
             }
         }
@@ -684,6 +957,29 @@ mod tests {
         assert_eq!(e.waiting()[0].id, 2);
         assert!(!e.tick(43).iter().any(|m| m.kind == "expired"));
         assert!(e.tick(44).iter().any(|m| m.id == 2 && m.kind == "expired"));
+    }
+    #[test]
+    fn a_failed_group_costs_no_other_group() {
+        let mut e = Engine::new(Fake::default(), Config::default());
+        e.submit(1, "a", Class::Interactive, vec![0; 512], 400, 0)
+            .unwrap();
+        e.submit(2, "b", Class::Background, vec![0; 6000], 400, 0)
+            .unwrap();
+        let mut now = 0;
+        while e.groups().len() < 2 {
+            e.tick(now);
+            now += 1;
+            assert!(now < 100);
+        }
+        e.backend_mut().fail_next = true;
+        let events = e.tick(now);
+        let lost = events.iter().filter(|x| x.kind == "failed_device").count();
+        assert_eq!((lost, e.groups().len(), e.is_closed()), (1, 1, false));
+        let left = e.groups()[0].rows[0].id;
+        let done = (now + 1..now + 900)
+            .flat_map(|t| e.tick(t))
+            .any(|x| x.id == left && x.kind == "length");
+        assert!(done && e.is_idle());
     }
     #[test]
     fn failure_terminates_every_job_once() {
@@ -823,6 +1119,27 @@ mod relief_tests {
         assert_eq!(victims(&mut e, 501), 0);
         e.native_signal(501);
         assert_eq!(victims(&mut e, 501), 1);
+    }
+    #[test]
+    fn freed_buffers_get_a_reading_before_a_victim() {
+        let mut e = critical(0);
+        e.relieved(1);
+        assert_eq!(victims(&mut e, 1), 0);
+        assert_eq!(victims(&mut e, 400), 0);
+        e.pressure_sample(501, Some(7), false);
+        assert_eq!(victims(&mut e, 501), 1);
+    }
+    #[test]
+    fn rows_that_can_never_step_again_lose_a_victim() {
+        let mut e = critical(0);
+        e.pressure = Pressure::Constrained;
+        e.pressure_sample(1, Some(50), false);
+        e.backend_mut().spike = u64::MAX;
+        assert_eq!(victims(&mut e, 2), 0);
+        assert_eq!(victims(&mut e, 3), 0);
+        e.pressure_sample(501, Some(50), false);
+        assert_eq!(victims(&mut e, 501), 0);
+        assert_eq!(victims(&mut e, 502), 1);
     }
     #[test]
     fn emergencies_skip_delay() {

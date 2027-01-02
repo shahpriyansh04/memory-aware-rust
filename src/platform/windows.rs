@@ -33,7 +33,15 @@ pub fn available() -> Option<u64> {
     let m = status()?;
     Some(m.ullAvailPhys.min(m.ullAvailPageFile))
 }
-pub fn footprint() -> Option<u64> {
+pub fn footprint(pid: u32) -> Option<u64> {
+    // SAFETY: own and close the handle returned by Windows.
+    let process = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        OwnedHandle::from_raw_handle(handle)
+    };
     let mut info = PROCESS_MEMORY_COUNTERS_EX {
         cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
         ..Default::default()
@@ -41,12 +49,36 @@ pub fn footprint() -> Option<u64> {
     // SAFETY: the extended structure has the same prefix as the base counters.
     (unsafe {
         K32GetProcessMemoryInfo(
-            GetCurrentProcess(),
+            process.as_raw_handle(),
             std::ptr::from_mut(&mut info).cast(),
             info.cb,
         )
     } != 0)
         .then_some(info.PrivateUsage as u64)
+}
+/// End a process. One that is already gone is fine.
+pub fn end(pid: u32) -> io::Result<()> {
+    // SAFETY: own and close the handle returned by Windows.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            let error = io::Error::last_os_error();
+            // ERROR_INVALID_PARAMETER: no process has this number.
+            return if error.raw_os_error() == Some(87) {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        let handle = OwnedHandle::from_raw_handle(handle);
+        if TerminateProcess(handle.as_raw_handle(), 1) == 0
+            && WaitForSingleObject(handle.as_raw_handle(), 0) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        WaitForSingleObject(handle.as_raw_handle(), 5000);
+    }
+    Ok(())
 }
 pub fn pressure() -> Option<Level> {
     fn active(kind: MEMORY_RESOURCE_NOTIFICATION_TYPE) -> Option<bool> {
@@ -204,7 +236,7 @@ pub fn private(path: &Path, mode: &str) -> io::Result<File> {
 #[test]
 fn windows_native() {
     assert!(available().unwrap() <= total().unwrap());
-    assert!(footprint().unwrap() > 0);
+    assert!(footprint(std::process::id()).unwrap() > 0);
     assert!(pressure().is_some());
     let path = std::env::temp_dir().join(format!("engine-private-{}", std::process::id()));
     drop(private(&path, "new").unwrap());

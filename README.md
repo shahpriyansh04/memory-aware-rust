@@ -95,14 +95,14 @@ memory-aware serve fake --port 9000
 
 Open http://127.0.0.1:9000/ and connect with the operator key. Use the editor key as the bearer token for an OpenAI client with base URL `http://127.0.0.1:9000/v1` and model `fake`. The simulated model returns deterministic text. Stop with Ctrl+C.
 
-To use the optional MLX backend, install its dependencies as described above. The following example downloads roughly 880 MB. Run calibration on the intended device. Repeat it for other row counts and lengths to extend the measured table.
+To use the optional MLX backend, install its dependencies as described above. The following example downloads roughly 880 MB. Run calibration on the intended device. It measures every size the limits allow, and continues after an interruption. `--fresh` starts again. `--positions` and `--rows` measure one size only.
 
 ```sh
 memory-aware doctor
 memory-aware catalog
 memory-aware pull coder-1.5b --backend mlx
 memory-aware list
-memory-aware calibrate coder-1.5b --backend mlx --positions 2048 --rows 4
+memory-aware calibrate coder-1.5b --backend mlx
 memory-aware serve coder-1.5b --backend mlx --port 9000 --budget auto
 ```
 
@@ -116,7 +116,7 @@ The default backend is MLX on macOS and llama.cpp on Linux and Windows. Use the 
 
 ```sh
 memory-aware pull coder-1.5b --backend llamacpp
-memory-aware calibrate coder-1.5b --backend llamacpp --rows 2 --positions 2048
+memory-aware calibrate coder-1.5b --backend llamacpp
 memory-aware serve coder-1.5b --backend llamacpp
 ```
 
@@ -139,6 +139,14 @@ weight = 1
 The service starts one supervised process per alias. Each receives its minimum memory first. The weights divide the remaining memory. A model on the command line overrides the list. Replace the simulated names with downloaded and calibrated aliases for real use.
 
 On the operator page, inspect each worker, change the class of a waiting request, pause or resume a group, or preview and apply a unified memory budget. The server checks the group version or settings generation before applying a change. Budget changes survive worker restarts. Restarting the entire service reloads the settings file. Operator credentials are required for `/metrics` and `/api/diagnostics`.
+
+## Run the same final tests as the Python project
+
+`tests/final.py` runs the Python project's final tests against this engine. Without a test name it lists them. See the [guide](docs/final-tests.md).
+
+```sh
+uv run --project ../memory-aware --extra mlx --extra llamacpp python tests/final.py
+```
 
 ## Packaging and acceptance
 

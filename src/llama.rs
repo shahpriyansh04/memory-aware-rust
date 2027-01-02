@@ -56,7 +56,13 @@ struct Row {
     last: Option<u32>,
     generated: u64,
     limit: u64,
-    stop: bool,
+    stop: Stop,
+}
+/// What ends a reply before its limit.
+pub enum Stop {
+    Never,
+    Model,
+    Tokens(Vec<u32>),
 }
 pub struct Llama {
     child: Child,
@@ -67,6 +73,7 @@ pub struct Llama {
     cells: u64,
     active: u64,
     vocab: u64,
+    lost: bool,
 }
 impl Drop for Llama {
     fn drop(&mut self) {
@@ -76,18 +83,17 @@ impl Drop for Llama {
 }
 impl Llama {
     fn call<T: DeserializeOwned>(&mut self, args: Value) -> Result<T, String> {
-        writeln!(self.child.stdin.as_mut().unwrap(), "{args}").map_err(|e| e.to_string())?;
+        let sent = writeln!(self.child.stdin.as_mut().unwrap(), "{args}");
         let mut line = String::new();
-        self.output
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        if line.is_empty() {
+        if sent.is_err() || self.output.read_line(&mut line).is_err() || line.is_empty() {
+            self.lost = true;
             return Err(
                 "llama.cpp process stopped. Check LLAMA_PYTHON and llama-cpp-python 0.3.38.".into(),
             );
         }
         let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         if v["error"].is_string() {
+            self.lost |= v["error"] == "ConnectionError";
             return Err(format!("llama.cpp failed in {} ({})", args[0], v["error"]));
         }
         serde_json::from_value(v).map_err(|e| e.to_string())
@@ -116,6 +122,7 @@ impl Llama {
             bpt: 0,
             cells: 0,
             active: 0,
+            lost: false,
             vocab: 0,
         };
         let (context, bpt, vocab): (u64, u64, u64) = d.call(json!(["open", file]))?;
@@ -132,7 +139,11 @@ impl Llama {
                 return Err("Invalid GGUF cache geometry".into());
             }
             let base = fixed.saturating_add(scratch);
-            let fitting = capacity(budget, base, bpt)?;
+            // The working buffers shrink with the cache, so a smaller one may still fit.
+            let fitting = match capacity(budget, base, bpt) {
+                Err(_) if cells > 1024 => (cells / 2 / 256 * 256).max(1024),
+                found => found?,
+            };
             if fitting >= cells {
                 d.active = base + cells * bpt;
                 break;
@@ -146,6 +157,10 @@ impl Llama {
         d.vocab = vocab;
         Ok(d)
     }
+    /// Cache bytes that hold tokens now. They are part of the cells made at load.
+    fn live(&self) -> u64 {
+        self.rows.values().map(|r| r.pos as u64 * self.bpt).sum()
+    }
     fn add(
         &mut self,
         g: u64,
@@ -153,7 +168,7 @@ impl Llama {
         p: &[u32],
         n: u64,
         s: (f32, f32),
-        stop: bool,
+        stop: Stop,
     ) -> Result<(), String> {
         let total = p.len() as u64 + n.min(self.context);
         if n == 0
@@ -195,8 +210,11 @@ impl Backend for Llama {
     fn memory(&self) -> (u64, u64) {
         (self.active, 0)
     }
+    fn is_alive(&self) -> bool {
+        !self.lost
+    }
     fn insert(&mut self, g: u64, id: u64, p: &[u32], n: u64) -> Result<(), String> {
-        self.add(g, id, p, n, (0., 1.), false)
+        self.add(g, id, p, n, (0., 1.), Stop::Never)
     }
     fn remove(&mut self, g: u64, id: u64) -> Result<(), String> {
         let seq = self.rows.get(&(g, id)).ok_or("Unknown GGUF row")?.seq;
@@ -244,7 +262,12 @@ impl Backend for Llama {
                 r.last = Some(t);
                 r.generated += 1;
                 a.tokens.push(t);
-                if eos && r.stop {
+                let stop = match &r.stop {
+                    Stop::Never => false,
+                    Stop::Model => eos,
+                    Stop::Tokens(ends) => ends.contains(&t),
+                };
+                if stop {
                     a.finish = Some("stop".into())
                 } else if r.generated == r.limit {
                     a.finish = Some("length".into())
@@ -292,10 +315,17 @@ impl Runtime {
             Self::Llama(d) => d.bpt,
         }
     }
+    /// The process that holds the model.
+    pub fn process(&self) -> u32 {
+        match self {
+            Self::Mlx(d) => d.process(),
+            Self::Llama(d) => d.child.id(),
+        }
+    }
     pub fn measurements(&self) -> [u64; 4] {
         match self {
             Self::Mlx(d) => d.measurements(),
-            Self::Llama(d) => [d.active, 0, 0, d.active],
+            Self::Llama(d) => [d.active, d.live(), 0, d.active],
         }
     }
     pub fn release_unused(&mut self) -> Result<(), String> {
@@ -327,7 +357,32 @@ impl Runtime {
     ) -> Result<(), String> {
         match self {
             Self::Mlx(d) => d.insert_sampled(g, id, p, n, s, stop),
-            Self::Llama(d) => d.add(g, id, p, n, s, stop),
+            Self::Llama(d) => {
+                let stop = if stop { Stop::Model } else { Stop::Never };
+                d.add(g, id, p, n, s, stop)
+            }
+        }
+    }
+    /// Like `insert_sampled`, with end tokens chosen by the caller.
+    pub fn insert_until(
+        &mut self,
+        g: u64,
+        id: u64,
+        p: &[u32],
+        n: u64,
+        s: (f32, f32),
+        ends: Vec<u32>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Mlx(d) => d.insert_until(g, id, p, n, s, json!(ends)),
+            Self::Llama(d) => d.add(g, id, p, n, s, Stop::Tokens(ends)),
+        }
+    }
+    /// The tokens that end a reply of this model.
+    pub fn end_tokens(&mut self) -> Result<Vec<u32>, String> {
+        match self {
+            Self::Mlx(d) => d.end_tokens(),
+            Self::Llama(d) => d.call(json!(["ends"])),
         }
     }
 }
@@ -336,6 +391,27 @@ impl Backend for Runtime {
         match self {
             Self::Mlx(d) => d.memory(),
             Self::Llama(d) => d.memory(),
+        }
+    }
+    fn reusable(&self) -> u64 {
+        self.measurements()[2]
+    }
+    fn peak_seen(&self) -> u64 {
+        self.measurements()[3]
+    }
+    fn release_unused(&mut self) -> Result<(), String> {
+        Runtime::release_unused(self)
+    }
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Mlx(d) => d.is_alive(),
+            Self::Llama(d) => d.is_alive(),
+        }
+    }
+    fn destroy(&mut self, g: u64, ids: &[u64]) -> Result<(), String> {
+        match self {
+            Self::Mlx(d) => d.destroy(g, ids),
+            Self::Llama(d) => d.destroy(g, ids),
         }
     }
     fn insert(&mut self, g: u64, id: u64, p: &[u32], n: u64) -> Result<(), String> {
@@ -440,6 +516,7 @@ def run(op,*args):
         out=list(tokens[:n])
         if bos>=0 and L.llama_vocab_get_add_bos(vocab) and out[:1]!=[bos]:out.insert(0,bos)
         return out
+    if op=='ends':return [t for t in range(vocab_size) if L.llama_vocab_is_eog(vocab,t)]
     if op=='decode':return b''.join(map(piece,args[0])).decode(errors='replace')
     if op=='start':
         seq,(temp,top_p)=args
@@ -459,7 +536,10 @@ def run(op,*args):
         picks={}
         wanted={}
         def flush():
-            if L.llama_process(ctx,L.LLAMA_PROCESS_TYPE_DECODE,batch)!=0:raise RuntimeError()
+            status=L.llama_process(ctx,L.LLAMA_PROCESS_TYPE_DECODE,batch)
+            if status in (1,-2):raise MemoryError()
+            if status==-3:raise ConnectionError()
+            if status!=0:raise RuntimeError()
             for seq,index in wanted.items():
                 t=L.llama_sampler_sample(samplers[seq],ctx,index)
                 if not 0<=t<vocab_size:raise ValueError()

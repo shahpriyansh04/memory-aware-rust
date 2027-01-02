@@ -1,5 +1,6 @@
 use super::Level;
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -147,24 +148,22 @@ pub fn total() -> Option<u64> {
 pub fn available() -> Option<u64> {
     read()?.1
 }
-pub fn footprint() -> Option<u64> {
-    static SHARE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
-    let mut state = SHARE.lock().ok()?;
+pub fn footprint(pid: u32) -> Option<u64> {
+    static SHARES: Mutex<BTreeMap<u32, (Instant, u64)>> = Mutex::new(BTreeMap::new());
+    let mut shares = SHARES.lock().ok()?;
     let now = Instant::now();
-    if state.is_none_or(|(next, _)| next <= now) {
-        let s = fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    if shares.get(&pid).is_none_or(|(next, _)| *next <= now) {
+        let s = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap_or_default();
         let share = kib(&s, "Rss:")
             .zip(kib(&s, "Pss:"))
             .map_or(0, |(a, b)| a.saturating_sub(b));
-        *state = Some((
-            now + Duration::from_secs(10).max(now.elapsed() * 100),
-            share,
-        ));
+        let next = now + Duration::from_secs(10).max(now.elapsed() * 100);
+        shares.insert(pid, (next, share));
     }
-    let s = fs::read_to_string("/proc/self/status").ok()?;
+    let s = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     Some(
         kib(&s, "VmRSS:")?
-            .saturating_sub(state.as_ref()?.1)
+            .saturating_sub(shares[&pid].1)
             .max(kib(&s, "RssAnon:").unwrap_or(1)),
     )
 }
@@ -238,7 +237,7 @@ fn hierarchy() {
     assert_eq!(level(0.5, 0.3, 0.), Level::Warning);
     assert_eq!(level(0.5, 0.3, 0.3), Level::Critical);
     assert!(available().unwrap() <= total().unwrap());
-    assert!(footprint().unwrap() > 0);
+    assert!(footprint(std::process::id()).unwrap() > 0);
 }
 
 #[test]

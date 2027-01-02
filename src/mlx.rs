@@ -13,7 +13,6 @@ use std::{
 #[derive(Deserialize)]
 struct Reply {
     value: Value,
-    memory: [u64; 4],
 }
 type Step = (Vec<(u64, u64)>, Vec<(u64, u32, Option<String>)>);
 #[derive(Default)]
@@ -77,6 +76,8 @@ pub struct MlxBackend {
     stats: [u64; 4],
     peak: u64,
     control: bool,
+    /// The process or the device failed, so nothing more can run.
+    lost: bool,
 }
 impl MlxBackend {
     pub fn load(path: &Path, budget: u64) -> Result<Self, String> {
@@ -121,6 +122,7 @@ impl MlxBackend {
             stats: [0; 4],
             peak: 0,
             control,
+            lost: false,
         };
         // Quantized weights do not determine the actual KV scalar type. Probe one block.
         let (scalar, block, allocated): (u64, u64, u64) =
@@ -136,23 +138,24 @@ impl MlxBackend {
         Ok(model)
     }
     fn call<T: DeserializeOwned>(&mut self, request: Value) -> Result<T, String> {
-        writeln!(self.child.stdin.as_mut().unwrap(), "{request}").map_err(|e| e.to_string())?;
+        let sent = writeln!(self.child.stdin.as_mut().unwrap(), "{request}");
         let mut line = String::new();
-        if self
-            .output
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
+        if sent.is_err() || self.output.read_line(&mut line).is_err() || line.is_empty() {
+            self.lost = true;
             return Err("MLX device process exited".into());
         }
         let result: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if let Some(memory) = result.get("memory") {
+            self.stats = serde_json::from_value(memory.clone()).map_err(|e| e.to_string())?;
+            self.peak = self.peak.max(self.stats[3]);
+        }
         if let Some(reason) = result["error"].as_str() {
+            // Any other failure of the library means that the device cannot be trusted.
+            self.lost |=
+                reason.starts_with("RuntimeError") && !crate::engine::out_of_memory(reason);
             return Err(reason.to_owned());
         }
         let reply: Reply = serde_json::from_value(result).map_err(|e| e.to_string())?;
-        self.stats = reply.memory;
-        self.peak = self.peak.max(self.stats[3]);
         serde_json::from_value(reply.value).map_err(|e| e.to_string())
     }
     pub fn render(&mut self, messages: &[(String, String)]) -> Result<Vec<u32>, String> {
@@ -161,12 +164,18 @@ impl MlxBackend {
     pub fn decode(&mut self, tokens: &[u32]) -> Result<String, String> {
         self.call(json!(["decode", tokens]))
     }
+    pub fn end_tokens(&mut self) -> Result<Vec<u32>, String> {
+        self.call(json!(["ends"]))
+    }
     pub fn release_unused(&mut self) -> Result<(), String> {
         self.call(json!(["clear"]))
     }
     /// Active, live KV, allocator cache and peak bytes since previous operation.
     pub fn measurements(&self) -> [u64; 4] {
         self.stats
+    }
+    pub fn process(&self) -> u32 {
+        self.child.id()
     }
     pub fn peak(&self) -> u64 {
         self.peak
@@ -191,6 +200,18 @@ impl MlxBackend {
         limit: u64,
         sampling: (f32, f32),
         stop: bool,
+    ) -> Result<(), String> {
+        self.insert_until(g, id, prompt, limit, sampling, json!(stop))
+    }
+    /// `stop` is a list of end tokens, `true` for those of the model or `false` for none.
+    pub fn insert_until(
+        &mut self,
+        g: u64,
+        id: u64,
+        prompt: &[u32],
+        limit: u64,
+        sampling: (f32, f32),
+        stop: Value,
     ) -> Result<(), String> {
         if limit == 0
             || prompt.is_empty()
@@ -232,6 +253,22 @@ impl MlxBackend {
 impl Backend for MlxBackend {
     fn memory(&self) -> (u64, u64) {
         (self.stats[0], self.stats[1])
+    }
+    fn reusable(&self) -> u64 {
+        self.stats[2]
+    }
+    fn peak_seen(&self) -> u64 {
+        self.stats[3]
+    }
+    fn release_unused(&mut self) -> Result<(), String> {
+        MlxBackend::release_unused(self)
+    }
+    fn is_alive(&self) -> bool {
+        !self.lost
+    }
+    fn destroy(&mut self, g: u64, _: &[u64]) -> Result<(), String> {
+        self.groups.remove(&g);
+        self.call(json!(["destroy", g]))
     }
     fn insert(&mut self, g: u64, id: u64, prompt: &[u32], reply: u64) -> Result<(), String> {
         self.insert_sampled(g, id, prompt, reply, (0., 1.), false)
@@ -335,6 +372,9 @@ class Dense(BatchKVCache):
             self._idx -= gap
             self.left_padding -= gap
         self.resize(self._idx, gap)
+        if self.keys is not None:
+            # Start the copy now. Until it runs, the memory of removed rows stays in use.
+            mx.async_eval(self.keys, self.values)
 
     def extend(self, other):
         super().extend(other)
@@ -388,7 +428,7 @@ class Device:
         if not self.control:
             opts["caches"] = [[Empty() for _ in self.model.layers]]
             if stop:
-                opts["stop_sequences"] = [StopSequences([(t,) for t in self.tok.eos_token_ids])]
+                opts["stop_sequences"] = [StopSequences([(t,) for t in (self.tok.eos_token_ids if stop is True else stop)])]
             if temp >= 0.0001 and top_p > 0:
                 sampler = make_sampler(temp=temp, top_p=top_p)
                 opts["samplers"] = [lambda logits: sampler(logits.astype(mx.float32))]
@@ -409,9 +449,10 @@ class Device:
             gen.remove([uid])
 
     def destroy(self, group):
-        gen = self.groups.pop(group)
-        mx.synchronize(gen.stream)
-        gen.close()
+        gen = self.groups.pop(group, None)
+        if gen is not None:
+            mx.synchronize(gen.stream)
+            gen.close()
 
     def render(self, pairs):
         try:
@@ -450,6 +491,7 @@ def serve():
     actions = {k: getattr(device, k) for k in
                ("load", "insert", "step", "remove", "destroy", "render", "decode")}
     actions["clear"] = mx.clear_cache
+    actions["ends"] = lambda: sorted(device.tok.eos_token_ids)
     try:
         for line in sys.stdin:
             try:
@@ -460,6 +502,11 @@ def serve():
                 response = dict(value=result, memory=device.measure())
             except Exception as exc:
                 response = dict(error=f"{type(exc).__name__}: {exc}")
+                exc = None
+                try:
+                    response["memory"] = device.measure()
+                except Exception:
+                    pass
             print(json.dumps(response), file=sys.__stdout__, flush=True)
     finally:
         device.close()

@@ -17,7 +17,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         s => s.parse::<u64>(),
     };
     let fifo = args.iter().any(|a| a == "--fifo");
-    let usage = "usage: memory-aware catalog | list | pull ALIAS | remove ALIAS | key | doctor | calibrate ALIAS | serve ALIAS [--port PORT] [--budget MiB] [--config FILE] | version | worker | trace NAME [SEED] | bench NAME [SEED] [--fifo] | replay FILE [--fifo]";
+    let usage = "usage: memory-aware catalog | list | pull ALIAS | remove ALIAS | key | doctor | calibrate ALIAS [--fresh] | serve ALIAS [--port PORT] [--budget MiB] [--config FILE] | version | worker | trace NAME [SEED] | bench NAME [SEED] [--fifo] | replay FILE [--fifo]";
     match arg(0) {
         "version" if COMMANDS.contains(&"version") => println!("{}", env!("CARGO_PKG_VERSION")),
         "worker" => worker::run()?,
@@ -51,23 +51,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             if arg(0) == "doctor" {
-                println!(
-                    "{} {} | process footprint {:?} bytes | RAM {:?} bytes",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH,
-                    platform::footprint(),
-                    platform::physical_bytes()
-                );
-                println!(
-                    "Loopback port 9000 available: {}",
-                    std::net::TcpListener::bind(("127.0.0.1", 9000)).is_ok()
-                );
-                println!(
-                    "Keys readable: {}",
-                    security::KeyStore::new(&data)
-                        .authenticate("diagnostic")
-                        .is_ok()
-                );
+                doctor(&data);
                 println!(
                     "MLX available: {}",
                     std::process::Command::new(
@@ -279,25 +263,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let [model] = models.as_slice() else {
                     return Err("Choose one model to calibrate".into());
                 };
-                let (positions, rows) = if explicit {
-                    (arg(4).parse()?, arg(5).parse()?)
-                } else {
-                    (
+                let chunk = cfg.limits["chunk_tokens"].as_u64().unwrap_or(256);
+                let given = if explicit && !arg(4).is_empty() && !arg(4).starts_with("--") {
+                    Some((arg(4).parse()?, arg(5).parse()?))
+                } else if option("--positions").is_some() || option("--rows").is_some() {
+                    Some((
                         option("--positions").unwrap_or("2048").parse()?,
                         option("--rows").unwrap_or("4").parse()?,
-                    )
+                    ))
+                } else {
+                    None
                 };
-                println!(
-                    "{}",
-                    calibration::measure_with_budget(
-                        model,
-                        positions,
-                        rows,
-                        cfg.limits["chunk_tokens"].as_u64().unwrap_or(256),
-                        budget
-                    )?
-                    .display()
-                );
+                if args.iter().any(|a| a == "--fresh") {
+                    match std::fs::remove_file(calibration::path(model)?) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                        _ => (),
+                    }
+                }
+                let file = if let Some((positions, rows)) = given {
+                    calibration::measure_with_budget(model, positions, rows, chunk, budget)?
+                } else {
+                    let limit = |key: &str, default| cfg.limits[key].as_u64().unwrap_or(default);
+                    let reserve =
+                        limit("reserve_prompt_tokens", 2048) + limit("reserve_output_tokens", 512);
+                    let rows = limit("max_active", 8) as usize;
+                    calibration::measure_service(model, rows, reserve, chunk, budget)?
+                };
+                println!("{}", file.display());
                 return Ok(());
             }
             let mut limits = cfg.limits;
@@ -346,4 +338,88 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err(usage.into()),
     }
     Ok(())
+}
+
+/// The checks of this machine. Each line starts with ok, warning or problem.
+fn doctor(data: &std::path::Path) {
+    use memory_aware::platform::Platform as _;
+    let say = |outcome: &str, name: &str, found: String| println!("{outcome:8} {name}: {found}");
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let known = matches!(os, "linux" | "macos" | "windows");
+    let outcome = if known { "ok" } else { "problem" };
+    say(outcome, "System", format!("{os} {arch}"));
+    match std::net::TcpListener::bind(("127.0.0.1", 9000)) {
+        Ok(_) => say("ok", "Port", "9000 is free".into()),
+        Err(_) => say(
+            "warning",
+            "Port",
+            "9000 is in use. Choose another with --port".into(),
+        ),
+    }
+
+    let mut native = platform::Native::default();
+    let begun = std::time::Instant::now();
+    let mut reading = native.sample();
+    // The first signal of macOS can take a moment.
+    while reading.signal.is_none() && begun.elapsed().as_secs() < 5 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        reading = native.sample();
+    }
+    let mib = |bytes: u64| bytes / memory_aware::memory::MIB;
+    match (reading.available, platform::physical_bytes()) {
+        (Some(free), Some(total)) => say(
+            if free.saturating_mul(100) < total.saturating_mul(15) {
+                "warning"
+            } else {
+                "ok"
+            },
+            "Memory",
+            format!("{} of {} MiB are available", mib(free), mib(total)),
+        ),
+        _ => say(
+            "warning",
+            "Memory",
+            "some memory readings are missing".into(),
+        ),
+    }
+    // Tests write a pressure level there, as for the service.
+    let simulated = std::env::var_os("ENGINE_FAKE_ROOT").and_then(|root| {
+        std::fs::read_to_string(std::path::Path::new(&root).join("pressure")).ok()
+    });
+    let level = match simulated.as_deref().map(str::trim) {
+        Some("normal") => Some("normal"),
+        Some("warning") => Some("warning"),
+        Some("critical") => Some("critical"),
+        Some(_) => None,
+        None => reading.signal.map(|(_, level)| match level {
+            platform::Level::Normal => "normal",
+            platform::Level::Warning => "warning",
+            platform::Level::Critical => "critical",
+        }),
+    };
+    match level {
+        Some(level) => say(
+            if level == "normal" { "ok" } else { "warning" },
+            "Memory pressure",
+            format!("the system reports {level} memory pressure"),
+        ),
+        None => say(
+            "warning",
+            "Memory pressure",
+            "the system gives no signal".into(),
+        ),
+    }
+
+    let file = data.join(format!(".doctor-{}", std::process::id()));
+    let private = security::write_private(&file, b"").is_ok() && security::is_private(&file);
+    let _ = std::fs::remove_file(&file);
+    if private {
+        say("ok", "Private files", "only your user can read them".into());
+    } else {
+        say(
+            "problem",
+            "Private files",
+            "cannot write a file that only you can read".into(),
+        );
+    }
 }

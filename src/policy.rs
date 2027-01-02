@@ -1,6 +1,8 @@
 //! Pure scheduling for a single model and cache layout per worker.
 use crate::memory::{Calibration, Kind, Layout, MIB, Pool, Shape};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -19,7 +21,24 @@ pub enum Pressure {
     Constrained,
     Critical,
     Unknown,
+    /// Memory has recovered. One request may start before all others.
     Trial,
+    /// One request may start because the wait was long, though memory has not fully recovered.
+    #[serde(rename = "constrained_trial")]
+    ConstrainedTrial,
+}
+impl Pressure {
+    pub fn is_trial(self) -> bool {
+        matches!(self, Self::Trial | Self::ConstrainedTrial)
+    }
+    /// What the service reports. A trial is a rule for admissions, not a level.
+    pub fn level(self) -> Self {
+        match self {
+            Self::Trial => Self::Normal,
+            Self::ConstrainedTrial => Self::Constrained,
+            level => level,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
@@ -29,6 +48,12 @@ pub struct Row {
     pub reply: u64,
     pub arrival_ms: u64,
     pub bypasses: u64,
+    /// Position in the order of admission. Zero while the request waits.
+    #[serde(default)]
+    pub admitted: u64,
+    /// Prompt tokens the model has read. A group with an unread prompt is still prefilling.
+    #[serde(default)]
+    pub prompt_done: u64,
 }
 impl Row {
     fn age(&self) -> (u64, u64) {
@@ -43,6 +68,9 @@ pub struct Group {
     pub id: u64,
     pub rows: Vec<Row>,
     pub last_step: u64,
+    /// Keeps its reservation, but takes no new rows and no turns.
+    #[serde(default)]
+    pub paused: bool,
 }
 impl Group {
     fn class(&self) -> Class {
@@ -184,14 +212,15 @@ pub enum Requirement {
 
 /// Returns None when the row can start alone. Extra budgets are in Config order.
 pub fn check_alone(cfg: &Config, row: &Row) -> Option<Requirement> {
-    idle_cost(cfg, row).err()
+    idle_cost(&Prices::new(cfg), row).err()
 }
 
 /// Return both costs so the same calibrated price can be used for the reserve check.
-fn idle_cost(cfg: &Config, row: &Row) -> Result<(u64, u64), Requirement> {
-    let view = View::new(cfg, cfg.baseline, 0).idle();
+fn idle_cost(prices: &Prices, row: &Row) -> Result<(u64, u64), Requirement> {
+    let cfg = prices.cfg;
+    let view = View::new(prices, cfg.baseline, 0).idle();
     let k = cfg.layout().price([row.positions()]).positions;
-    let Some(temp) = cfg.temporary_for(1, row.positions(), cfg.chunk) else {
+    let Some(temp) = prices.temporary(Steps::New, 1, row.positions(), cfg.chunk) else {
         return Err(Requirement::Uncalibrated);
     };
     if view.score(k, temp).is_some() {
@@ -208,7 +237,7 @@ fn idle_cost(cfg: &Config, row: &Row) -> Result<(u64, u64), Requirement> {
     })
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Recovery {
     level: Pressure,
     since: u64,
@@ -240,15 +269,15 @@ impl Recovery {
                 since: now,
                 ..Default::default()
             };
-        } else if self.level == Trial {
-            if trial_admitted {
-                self.level = Normal
-            }
-        } else if self.level != Normal {
+        } else if self.level.is_trial() && trial_admitted {
+            self.level = Normal
+        } else if !matches!(self.level, Normal | Trial) {
             if matches!(self.level, Critical | Unknown) {
                 self.since = now;
             }
-            self.level = Constrained;
+            if self.level != ConstrainedTrial {
+                self.level = Constrained;
+            }
             if available.unwrap_or_default() < 20 {
                 self.healthy = 0;
                 self.last = None
@@ -256,8 +285,10 @@ impl Recovery {
                 self.healthy += 1;
                 self.last = Some(now)
             }
-            if self.healthy >= 5 || now.saturating_sub(self.since) >= 60000 {
+            if self.healthy >= 5 {
                 self.level = Trial
+            } else if now.saturating_sub(self.since) >= 60000 {
+                self.level = ConstrainedTrial
             }
         }
         self.level
@@ -275,21 +306,16 @@ impl Config {
             .price(g.rows.iter().map(Row::positions))
             .positions
     }
-    fn temporary_for(&self, rows: usize, positions: u64, chunk: u64) -> Option<u64> {
+    fn temporary_for(&self, steps: Steps, rows: usize, positions: u64, chunk: u64) -> Option<u64> {
         let Some(table) = &self.calibration else {
             return Some(self.temporary);
         };
         let mut temp = 0;
-        for kind in [
-            Kind::Prefill,
-            Kind::Decode,
-            Kind::Join,
-            Kind::Remove,
-            Kind::Transition,
-        ] {
-            let removing = kind == Kind::Remove;
-            let rows = rows - usize::from(removing);
-            let positions = if rows == 0 { 0 } else { positions };
+        for &kind in steps.kinds() {
+            let rows = rows - usize::from(kind == Kind::Remove);
+            if rows == 0 {
+                continue; // The last row leaves with its whole group.
+            }
             temp = temp.max(table.transient(Shape {
                 kind,
                 rows,
@@ -299,15 +325,6 @@ impl Config {
         }
         Some(temp)
     }
-    fn lifetime(&self, groups: &[Group], chunk: u64) -> Option<u64> {
-        groups.iter().try_fold(0, |t, g| {
-            Some(t.max(self.temporary_for(
-                g.rows.len(),
-                g.rows.iter().map(Row::positions).max()?,
-                chunk,
-            )?))
-        })
-    }
     fn dense(&self, positions: u64) -> u64 {
         if self.cells.is_some() {
             0
@@ -316,16 +333,121 @@ impl Config {
         }
     }
 }
+/// The operations that one price covers. Work that is over, such as reading a prompt, costs nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Steps {
+    /// Everything after a request starts in a group of its own.
+    New,
+    /// The same after it joins a running group, with the join.
+    Join,
+    Prefill,
+    Decode,
+    /// What a group may still need, for a change of the budget.
+    Prefilling,
+    Decoding,
+}
+impl Steps {
+    fn kinds(self) -> &'static [Kind] {
+        use Kind::*;
+        match self {
+            Self::New => &[Prefill, Decode],
+            Self::Join => &[Prefill, Decode, Join],
+            Self::Prefill => &[Prefill],
+            Self::Decode => &[Decode],
+            Self::Prefilling => &[Prefill, Transition, Decode, Remove],
+            Self::Decoding => &[Decode, Remove],
+        }
+    }
+}
+impl Group {
+    fn prefilling(&self) -> bool {
+        self.rows.iter().any(|r| r.prompt_done < r.prompt)
+    }
+}
+/// The steps, the number of rows, the longest row and the tokens of a step.
+type PriceKey = (Steps, usize, usize, u64);
+/// Temporary memory for one decision. The table is searched once for each measured size,
+/// because all lengths between two measured ones have the same price.
+struct Prices<'a> {
+    cfg: &'a Config,
+    lengths: Vec<u64>,
+    known: RefCell<HashMap<PriceKey, Option<u64>>>,
+}
+impl<'a> Prices<'a> {
+    fn new(cfg: &'a Config) -> Self {
+        let table = cfg.calibration.iter().flat_map(|table| &table.0);
+        let mut lengths: Vec<_> = table.map(|(shape, _)| shape.positions).collect();
+        lengths.sort_unstable();
+        lengths.dedup();
+        Self {
+            cfg,
+            lengths,
+            known: RefCell::default(),
+        }
+    }
+    fn temporary(&self, steps: Steps, rows: usize, positions: u64, chunk: u64) -> Option<u64> {
+        let size = self.lengths.partition_point(|&n| n < positions);
+        *self
+            .known
+            .borrow_mut()
+            .entry((steps, rows, size, chunk))
+            .or_insert_with(|| self.cfg.temporary_for(steps, rows, positions, chunk))
+    }
+    fn of_group(&self, steps: Steps, group: &Group, chunk: u64) -> Option<u64> {
+        let longest = group.rows.iter().map(Row::positions).max()?;
+        self.temporary(steps, group.rows.len(), longest, chunk)
+    }
+    /// The next step of a group, which is prefill while any prompt is unread.
+    fn step(&self, group: &Group, chunk: u64) -> Option<u64> {
+        let steps = if group.prefilling() {
+            Steps::Prefill
+        } else {
+            Steps::Decode
+        };
+        self.of_group(steps, group, chunk)
+    }
+    /// The steps a group still needs. One that cannot run must not hold back the others.
+    fn lifetime(&self, group: &Group, chunk: u64) -> u64 {
+        let steps = if group.prefilling() {
+            Steps::New
+        } else {
+            Steps::Decode
+        };
+        self.of_group(steps, group, chunk).unwrap_or_default()
+    }
+    /// Everything that the reserved work may still do. None if a part was never measured.
+    fn everything(&self, groups: &[Group], chunk: u64) -> Option<u64> {
+        groups.iter().try_fold(0, |t, g| {
+            let steps = if g.prefilling() {
+                Steps::Prefilling
+            } else {
+                Steps::Decoding
+            };
+            Some(t.max(self.of_group(steps, g, chunk)?))
+        })
+    }
+}
+/// Cache and temporary memory of each group, so that a candidate only prices the one it changes.
+struct Held(Vec<(u64, u64)>);
+impl Held {
+    fn new(prices: &Prices, groups: &[Group], chunk: u64) -> Self {
+        let price = |g| (prices.cfg.cost(g), prices.lifetime(g, chunk));
+        Self(groups.iter().map(price).collect())
+    }
+}
 #[derive(Clone, Copy)]
 struct View<'a> {
+    prices: &'a Prices<'a>,
     cfg: &'a Config,
     pool: Pool,
     chunk: u64,
     idle: bool,
 }
 impl<'a> View<'a> {
-    fn new(cfg: &'a Config, used: u64, live: u64) -> Self {
+    fn new(prices: &'a Prices<'a>, used: u64, live: u64) -> Self {
+        let cfg = prices.cfg;
         Self {
+            prices,
             cfg,
             pool: Pool {
                 used,
@@ -340,7 +462,7 @@ impl<'a> View<'a> {
     fn idle(self) -> Self {
         Self {
             idle: true,
-            ..Self::new(self.cfg, self.pool.baseline, 0)
+            ..Self::new(self.prices, self.pool.baseline, 0)
         }
     }
     // Fractions are compared with cross products, so ties are stable across platforms.
@@ -367,23 +489,32 @@ impl<'a> View<'a> {
         parts.sort_unstable_by(|a, b| b.cmp(a));
         Some(parts)
     }
-    fn score_groups(self, groups: &[Group], reserve: bool) -> Option<Vec<Ratio>> {
-        let cfg = self.cfg;
-        let mut temp = cfg.lifetime(groups, self.chunk)?;
-        let (mut interactive, mut other) = (0u64, 0u64);
-        for g in groups {
-            let bucket = if g.class() == I {
-                &mut interactive
-            } else {
-                &mut other
-            };
-            *bucket = bucket.checked_add(cfg.cost(g))?;
-        }
-        if reserve && cfg.reserve_tokens > 0 {
-            interactive = interactive.max(cfg.layout().price([cfg.reserve_tokens]).positions);
-            temp = temp.max(cfg.temporary_for(1, cfg.reserve_tokens, self.chunk)?);
+    fn score_held(
+        self,
+        mut interactive: u64,
+        other: u64,
+        mut temp: u64,
+        reserve: bool,
+    ) -> Option<Vec<Ratio>> {
+        let tokens = self.cfg.reserve_tokens;
+        if reserve && tokens > 0 {
+            interactive = interactive.max(self.cfg.layout().price([tokens]).positions);
+            temp = temp.max(self.prices.temporary(Steps::New, 1, tokens, self.chunk)?);
         }
         self.score(interactive.checked_add(other)?, temp)
+    }
+}
+impl View<'_> {
+    /// The row fits in a new group beside nothing else, without using the interactive reserve.
+    fn servable(self, row: &Row) -> bool {
+        let k = self.cfg.layout().price([row.positions()]).positions;
+        row.class == I
+            || self
+                .prices
+                .temporary(Steps::New, 1, row.positions(), self.chunk)
+                .is_some_and(|t| {
+                    self.score(k, t).is_some() && self.score_held(0, k, t, true).is_some()
+                })
     }
 }
 #[derive(Debug, Clone, Copy, Eq)]
@@ -414,12 +545,13 @@ pub struct Preview {
 }
 
 pub fn preview(cfg: &Config, groups: &[Group], used: u64, live: u64, budget: u64) -> Preview {
-    let mut view = View::new(cfg, used, live);
+    let prices = Prices::new(cfg);
+    let mut view = View::new(&prices, used, live);
     view.pool.budget = budget;
     let positions = groups
         .iter()
         .try_fold(0u64, |sum, g| sum.checked_add(cfg.cost(g)));
-    let pricing = positions.zip(cfg.lifetime(groups, cfg.chunk));
+    let pricing = positions.zip(prices.everything(groups, cfg.chunk.max(cfg.constrained_chunk)));
     let projected_peak = pricing.map(|(k, t)| view.pool.peak(cfg.dense(k), t));
     let safe = pricing.is_some_and(|(k, t)| view.score(k, t).is_some());
     let mut blockers = Vec::new();
@@ -435,11 +567,15 @@ pub fn preview(cfg: &Config, groups: &[Group], used: u64, live: u64, budget: u64
 }
 
 pub fn fits(cfg: &Config, groups: &[Group], used: u64, live: u64) -> bool {
-    View::new(cfg, used, live)
-        .score_groups(groups, false)
-        .is_some()
+    preview(cfg, groups, used, live, cfg.budget).safe
 }
-fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Result<Group, Reason> {
+fn place(
+    view: View<'_>,
+    groups: &[Group],
+    held: &Held,
+    row: &Row,
+    confined: bool,
+) -> Result<(Group, usize, u64), Reason> {
     let cfg = view.cfg;
     let reserved_rows = if cfg.max_active >= 2 {
         cfg.max_active.div_ceil(8)
@@ -479,22 +615,16 @@ fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Result<
     (0..=groups.len())
         .filter_map(|index| {
             let new = index == groups.len();
-            let mut trial = groups.to_vec();
             if new {
                 if groups.len() >= cfg.max_groups || reserve_blocked || background_full {
                     return None;
                 }
-                trial.push(Group {
-                    id: new_id,
-                    last_step: 0,
-                    rows: vec![],
-                });
-            } else if groups[index].class() != row.class {
+            } else if groups[index].class() != row.class || groups[index].paused {
                 return None;
             }
-            trial[index].rows.push(row.clone());
-            let group = &trial[index];
-            let charge = cfg.layout().price(group.rows.iter().map(Row::positions));
+            let before: &[Row] = if new { &[] } else { &groups[index].rows };
+            let lengths = || before.iter().chain([row]).map(Row::positions);
+            let charge = cfg.layout().price(lengths());
             let padding = Ratio(charge.wasted, charge.positions.max(1));
             if padding > Ratio(cfg.max_padding_percent, 100) {
                 if !priced {
@@ -506,34 +636,70 @@ fn place(view: View<'_>, groups: &[Group], row: &Row, confined: bool) -> Result<
                 refusal = Reason::WaitMemory;
                 priced = true;
             }
-            let score = view.score_groups(&trial, false)?;
+            let steps = if new { Steps::New } else { Steps::Join };
+            let own =
+                view.prices
+                    .temporary(steps, before.len() + 1, lengths().max()?, view.chunk)?;
+            let mut temp = own;
+            let (mut interactive, mut other) = (0u64, 0u64);
+            let mut add = |class, cost| {
+                let sum = if class == I {
+                    &mut interactive
+                } else {
+                    &mut other
+                };
+                *sum = sum.checked_add(cost)?;
+                Some(())
+            };
+            add(row.class, charge.positions)?;
+            for (_, (group, (cost, temporary))) in groups
+                .iter()
+                .zip(&held.0)
+                .enumerate()
+                .filter(|(i, _)| *i != index)
+            {
+                add(group.class(), *cost)?;
+                temp = temp.max(*temporary);
+            }
+            let score = view.score_held(interactive, other, temp, false)?;
             if confined {
-                let interactive = trial.iter().filter(|g| g.class() == I);
-                if interactive.clone().count() > reserved_groups
-                    || interactive.clone().map(|g| g.rows.len()).sum::<usize>() > reserved_rows
-                    || interactive
-                        .clone()
-                        .try_fold(0u64, |s, g| s.checked_add(cfg.cost(g)))?
-                        > cfg.layout().price([cfg.reserve_tokens]).positions
+                // Only interactive requests are confined, so this one counts too.
+                let mine = groups.iter().filter(|g| g.class() == I);
+                if mine.clone().count() + usize::from(new) > reserved_groups
+                    || mine.map(|g| g.rows.len()).sum::<usize>() + 1 > reserved_rows
+                    || interactive > cfg.layout().price([cfg.reserve_tokens]).positions
                 {
                     refusal = Reason::WaitProtectedRequest;
                     return None;
                 }
             }
-            if noninteractive && !groups.is_empty() && view.score_groups(&trial, true).is_none() {
+            if noninteractive
+                && !groups.is_empty()
+                && view.score_held(interactive, other, temp, true).is_none()
+            {
                 refusal = Reason::WaitInteractiveReserve;
                 return None;
             }
+            let id = if new { new_id } else { groups[index].id };
             let comfortable = !new && score[0] <= Ratio(cfg.comfort_percent, 100);
             let key = if comfortable {
-                (false, vec![padding], group.id)
+                (false, vec![padding], id)
             } else {
-                (true, score, group.id)
+                (true, score, id)
             };
-            Some((key, group.clone()))
+            Some((key, index, own))
         })
-        .min_by_key(|(key, _)| key.clone())
-        .map(|(_, group)| group)
+        .min_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, index, own)| {
+            let mut group = groups.get(index).cloned().unwrap_or(Group {
+                id: new_id,
+                last_step: 0,
+                paused: false,
+                rows: vec![],
+            });
+            group.rows.push(row.clone());
+            (group, index, own)
+        })
         .ok_or(refusal)
 }
 
@@ -546,7 +712,7 @@ fn victim(cfg: &Config, groups: &[Group]) -> Option<u64> {
                     .layout()
                     .price(g.rows.iter().filter(|r| r.id != row.id).map(Row::positions))
                     .positions;
-                (row.class, cfg.cost(g) - remaining, row.age())
+                (row.class, cfg.cost(g) - remaining, (row.admitted, row.id))
             })
         })
         .max()
@@ -601,8 +767,9 @@ pub(crate) fn decide_with_deadline(
 ) -> Decision {
     let cursor = cursor % CYCLE.len();
     let small = cfg.chunk.min(cfg.constrained_chunk);
-    let mut view = View::new(cfg, used, live);
-    if pressure == Pressure::Constrained {
+    let prices = Prices::new(cfg);
+    let mut view = View::new(&prices, used, live);
+    if pressure.level() == Pressure::Constrained {
         view.chunk = small
     }
     let mut plan = Decision {
@@ -643,11 +810,12 @@ pub(crate) fn decide_with_deadline(
     let reserve = if cfg.reserve_tokens == 0 {
         Some((0, 0))
     } else {
-        cfg.temporary_for(1, cfg.reserve_tokens, cfg.chunk)
+        prices
+            .temporary(Steps::New, 1, cfg.reserve_tokens, cfg.chunk)
             .map(|peak| (cfg.layout().price([cfg.reserve_tokens]).positions, peak))
     };
     for row in ordered {
-        let (positions, temporary) = match idle_cost(cfg, &row) {
+        let (positions, temporary) = match idle_cost(&prices, &row) {
             Ok(cost) => cost,
             Err(required) => {
                 plan.rejected.push(row.id);
@@ -685,19 +853,20 @@ pub(crate) fn decide_with_deadline(
             .map(|(i, _)| i)
     };
     let mut protected = oldest(&queue);
+    let mut held = Held::new(&prices, &groups, view.chunk);
     let mut pending = 0;
     let mut interactive = 0;
-    while pressure != Pressure::Constrained
-        && (pressure != Pressure::Trial || plan.admit.is_empty())
-    {
+    while pressure != Pressure::Constrained && (!pressure.is_trial() || plan.admit.is_empty()) {
         while pending < queue.len() && queue[pending].2 {
             pending += 1
         }
         if pending == queue.len() {
             break;
         }
-        let mut idx = protected.filter(|&i| !queue[i].2).unwrap_or(pending);
-        if groups.is_empty() && queue[idx].1 {
+        let first = protected.filter(|&i| !queue[i].2);
+        let mut idx = first.unwrap_or(pending);
+        // On an idle engine, work that would use the reserve lets interactive work go first.
+        if first.is_none() && groups.is_empty() && !view.servable(&queue[idx].0) {
             while interactive < queue.len()
                 && (queue[interactive].0.class != I || queue[interactive].2)
             {
@@ -719,8 +888,8 @@ pub(crate) fn decide_with_deadline(
             plan.reasons.insert(row.id, Reason::WaitProtectedRequest);
             continue;
         }
-        let group = match place(view, &groups, row, confined) {
-            Ok(group) => group,
+        let (group, index, temporary) = match place(view, &groups, &held, row, confined) {
+            Ok(placed) => placed,
             Err(reason) => {
                 plan.reasons.insert(row.id, reason);
                 continue;
@@ -728,15 +897,20 @@ pub(crate) fn decide_with_deadline(
         };
         plan.reasons.insert(
             row.id,
-            if groups.iter().any(|g| g.id == group.id) {
+            if index < groups.len() {
                 Reason::AdmittedJoin
             } else {
                 Reason::AdmittedNewGroup
             },
         );
         plan.admit.push((row.id, group.id));
-        groups.retain(|g| g.id != group.id);
-        groups.push(group);
+        let cost = (cfg.cost(&group), temporary);
+        if index < groups.len() {
+            (groups[index], held.0[index]) = (group, cost);
+        } else {
+            groups.push(group);
+            held.0.push(cost);
+        }
         let age = queue.remove(idx).0.age();
         for (older, _, _) in &mut queue {
             if older.age() < age {
@@ -751,23 +925,26 @@ pub(crate) fn decide_with_deadline(
         .filter(|q| q.0.bypasses != 0)
         .map(|q| (q.0.id, q.0.bypasses))
         .collect();
-    if view.score_groups(&groups, false).is_none() {
-        view.chunk = small;
-        if view.score_groups(&groups, false).is_none() {
-            return plan;
-        }
-        plan.chunk = small;
-    }
+    // One group that does not fit must not hold back another that does.
+    let held = held
+        .0
+        .iter()
+        .try_fold(0u64, |sum, (cost, _)| sum.checked_add(*cost));
+    let step_fits = |g: &Group, chunk| {
+        held.zip(prices.step(g, chunk))
+            .is_some_and(|(k, t)| view.score(k, t).is_some())
+    };
+    groups.retain(|g| !g.paused);
+    groups.sort_by_key(|g| (g.last_step, g.id));
     for offset in 0..CYCLE.len() {
         let turn = (cursor + offset) % CYCLE.len();
-        if let Some(g) = groups
-            .iter()
-            .filter(|g| g.class() == CYCLE[turn])
-            .min_by_key(|g| (g.last_step, g.id))
-        {
-            plan.next = Some(g.id);
-            plan.cursor = (turn + 1) % CYCLE.len();
-            break;
+        for g in groups.iter().filter(|g| g.class() == CYCLE[turn]) {
+            if let Some(chunk) = [view.chunk, small].into_iter().find(|&c| step_fits(g, c)) {
+                plan.next = Some(g.id);
+                plan.chunk = chunk;
+                plan.cursor = (turn + 1) % CYCLE.len();
+                return plan;
+            }
         }
     }
     plan
@@ -784,6 +961,8 @@ mod tests {
             reply: 0,
             arrival_ms: 0,
             bypasses: 0,
+            admitted: 0,
+            prompt_done: 0,
         }
     }
     fn group(row: Row) -> Group {
@@ -791,10 +970,60 @@ mod tests {
             id: row.id,
             rows: vec![row],
             last_step: 0,
+            paused: false,
         }
     }
     fn run(cfg: &Config, groups: &[Group], waiting: &[Row]) -> Decision {
         decide(cfg, groups, waiting, 0, Pressure::Normal, 0, 0, 0)
+    }
+    #[test]
+    fn a_group_that_does_not_fit_does_not_stop_the_others() {
+        let shape = |rows, positions| {
+            [
+                Kind::Prefill,
+                Kind::Decode,
+                Kind::Join,
+                Kind::Remove,
+                Kind::Transition,
+            ]
+            .map(|kind| Shape {
+                kind,
+                rows,
+                chunk: 256,
+                positions,
+            })
+        };
+        let table = shape(1, 1024).map(|s| (s, 300 * MIB)).into_iter();
+        let table = table.chain(shape(1, 8192).map(|s| (s, 3000 * MIB)));
+        let cfg = Config {
+            budget: 4096 * MIB,
+            calibration: Some(Calibration(table.collect())),
+            ..Default::default()
+        };
+        let (large, small) = (group(row(1, I, 8000)), group(row(2, N, 1000)));
+        let plan = run(&cfg, &[large.clone(), small.clone()], &[]);
+        assert_eq!((plan.next, plan.cursor), (Some(2), 2));
+        assert_eq!(run(&cfg, &[large], &[]).next, None);
+    }
+    #[test]
+    fn paused_groups_take_no_rows_and_no_turns() {
+        let cfg = Config::default();
+        let mut stopped = group(row(1, I, 500));
+        stopped.paused = true;
+        let other = group(row(2, N, 500));
+        let plan = run(&cfg, &[stopped.clone(), other], &[row(3, I, 500)]);
+        assert_eq!(plan.admit, [(3, 3)]);
+        assert_eq!(plan.next, Some(3));
+        assert_eq!(run(&cfg, &[stopped], &[]).next, None);
+    }
+    #[test]
+    fn the_victim_is_the_last_one_admitted() {
+        let cfg = Config::default();
+        let mut early = row(1, B, 500);
+        (early.arrival_ms, early.admitted) = (9, 1);
+        let mut late = row(2, B, 500);
+        (late.arrival_ms, late.admitted) = (3, 2);
+        assert_eq!(victim(&cfg, &[group(early), group(late)]), Some(2));
     }
     #[test]
     fn fcfs_ties_and_padding_boundary() {
@@ -874,7 +1103,12 @@ mod tests {
         }
         assert_eq!(sample(1250, 20), Pressure::Trial);
         assert_eq!(sample(1300, 12), Pressure::Constrained);
-        assert_eq!(sample(61300, 16), Pressure::Trial);
+        assert_eq!(sample(61300, 16), Pressure::ConstrainedTrial);
+        for t in 1..=4 {
+            assert_eq!(sample(61300 + t * 250, 20), Pressure::ConstrainedTrial)
+        }
+        assert_eq!(sample(62550, 20), Pressure::Trial);
+        assert_eq!(Pressure::Trial.level(), Pressure::Normal);
     }
     #[test]
     fn reject_if_any_pool_too_small() {
@@ -920,6 +1154,7 @@ mod tests {
                         id: g,
                         rows: Vec::new(),
                         last_step: 0,
+                        paused: false,
                     })
                 }
                 groups[g as usize - 1].rows.push(r);
